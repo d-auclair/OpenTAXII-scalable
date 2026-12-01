@@ -1,4 +1,5 @@
 import datetime
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -949,6 +950,35 @@ def test_add_objects(
         assert db_job_detail.status == "success"
 
 
+def test_add_objects_commits_each_write_batch(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.upsert_batch_size = 2
+    objects = [
+        {
+            "type": "indicator",
+            "spec_version": "2.1",
+            "id": f"indicator--00000000-0000-4000-8000-00000000000{index}",
+            "pattern": f"[ipv4-addr:value = '203.0.113.{index}']",
+            "pattern_type": "stix",
+            "created": "2024-01-01T00:00:00.000Z",
+            "modified": "2024-01-01T00:00:00.000Z",
+        }
+        for index in range(3)
+    ]
+    session = taxii2_sqldb_api.db.session
+
+    with patch.object(session, "commit", wraps=session.commit) as commit:
+        taxii2_sqldb_api.add_objects(
+            api_root_id=API_ROOTS[0].id,
+            collection_id=COLLECTIONS[5].id,
+            objects=objects,
+        )
+
+    # Pending job, two object batches, two detail batches, completed job.
+    assert commit.call_count == 6
+
+
 def test_add_objects_only_keep_latest_version(taxii2_sqldb_api: Taxii2SQLDatabaseAPI):
     taxii2_sqldb_api.only_keep_latest_version = True
     object_id = "indicator--11111111-1111-4111-8111-111111111111"
@@ -1351,12 +1381,17 @@ def test_delete_object(
 
 
 def test_delete_objects_in_batch(taxii2_sqldb_api, db_stix_objects):
-    deleted = taxii2_sqldb_api.delete_objects(
-        collection_id=COLLECTIONS[5].id,
-        object_ids=[STIX_OBJECTS[0].id, STIX_OBJECTS[1].id, STIX_OBJECTS[0].id],
-    )
+    taxii2_sqldb_api.delete_batch_size = 1
+    session = taxii2_sqldb_api.db.session
+
+    with patch.object(session, "commit", wraps=session.commit) as commit:
+        deleted = taxii2_sqldb_api.delete_objects(
+            collection_id=COLLECTIONS[5].id,
+            object_ids=[STIX_OBJECTS[0].id, STIX_OBJECTS[1].id, STIX_OBJECTS[0].id],
+        )
 
     assert deleted == 3
+    assert commit.call_count == 2
     assert (
         taxii2_sqldb_api.db.session.query(STIXObject)
         .filter(STIXObject.collection_id == COLLECTIONS[5].id)

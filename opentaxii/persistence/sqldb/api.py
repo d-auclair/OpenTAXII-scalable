@@ -1202,83 +1202,98 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
     def add_objects(
         self, api_root_id: uuid.UUID, collection_id: uuid.UUID, objects: List[Dict]
     ) -> entities.Job:
-        def _work():
-            request_timestamp = datetime.datetime.now(datetime.timezone.utc)
-            job = taxii2models.Job(
-                api_root_id=api_root_id,
-                status="pending",
-                request_timestamp=request_timestamp,
-                completed_timestamp=None,
-                total_count=0,
-                success_count=0,
-                failure_count=0,
-                pending_count=0,
-            )
-            self.db.session.add(job)
-            self.db.session.flush()
-            job_details = []
-            job_detail_rows = []
-            stix_rows = []
-            stix_exclude_keys = ("id", "type", "spec_version")
-            for obj in objects:
-                version = get_object_version(obj)
-                stix_rows.append(
-                    {
-                        "id": obj["id"],
-                        "collection_id": collection_id,
-                        "type": obj["id"].split("--")[0],
-                        "spec_version": obj["spec_version"],
-                        "date_added": request_timestamp,
-                        "version": version,
-                        "serialized_data": {
-                            key: value
-                            for (key, value) in obj.items()
-                            if key not in stix_exclude_keys
-                        },
-                    }
-                )
-                job_detail_row = {
-                    "id": uuid.uuid4(),
-                    "job_id": job.id,
-                    "stix_id": obj["id"],
+        request_timestamp = datetime.datetime.now(datetime.timezone.utc)
+        job_id = uuid.uuid4()
+        job_row = {
+            "id": job_id,
+            "api_root_id": api_root_id,
+            "status": "pending",
+            "request_timestamp": request_timestamp,
+            "completed_timestamp": None,
+            "total_count": 0,
+            "success_count": 0,
+            "failure_count": 0,
+            "pending_count": 0,
+        }
+        job_details = []
+        job_detail_rows = []
+        stix_rows = []
+        stix_exclude_keys = ("id", "type", "spec_version")
+        for obj in objects:
+            version = get_object_version(obj)
+            stix_rows.append(
+                {
+                    "id": obj["id"],
+                    "collection_id": collection_id,
+                    "type": obj["id"].split("--")[0],
+                    "spec_version": obj["spec_version"],
+                    "date_added": request_timestamp,
                     "version": version,
-                    "message": "",
-                    "status": "success",
+                    "serialized_data": {
+                        key: value
+                        for (key, value) in obj.items()
+                        if key not in stix_exclude_keys
+                    },
                 }
-                job_detail_rows.append(job_detail_row)
-                job_details.append(taxii2models.JobDetail(**job_detail_row))
+            )
+            job_detail_row = {
+                "id": uuid.uuid4(),
+                "job_id": job_id,
+                "stix_id": obj["id"],
+                "version": version,
+                "message": "",
+                "status": "success",
+            }
+            job_detail_rows.append(job_detail_row)
+            job_details.append(taxii2models.JobDetail(**job_detail_row))
 
-            if stix_rows:
-                object_ids = [row["id"] for row in stix_rows]
-                self._lock_objects(collection_id, object_ids)
-                stix_rows.sort(key=lambda row: (row["id"], row["version"]))
-                for start in range(0, len(stix_rows), self.upsert_batch_size):
-                    batch = stix_rows[start : start + self.upsert_batch_size]
-                    self._insert_stix_rows(batch)
+        def _create_job():
+            self.db.session.execute(taxii2models.Job.__table__.insert(), [job_row])
 
+        self._run_with_retry(_create_job)
+
+        stix_rows.sort(key=lambda row: (row["id"], row["version"]))
+        deleted_versions = 0
+        for start in range(0, len(stix_rows), self.upsert_batch_size):
+            batch = stix_rows[start : start + self.upsert_batch_size]
+
+            def _write_stix_batch(batch=batch):
+                self._lock_objects(collection_id, [row["id"] for row in batch])
+                self._insert_stix_rows(batch)
                 if self.only_keep_latest_version:
-                    deleted_versions = self._prune_old_versions(
-                        collection_id, object_ids
+                    return self._prune_old_versions(
+                        collection_id, [row["id"] for row in batch]
                     )
-                    log.info(
-                        "taxii2.add_objects.prune_latest_only",
-                        api_root_id=str(api_root_id),
-                        collection_id=str(collection_id),
-                        object_count=len(set(object_ids)),
-                        deleted_versions=deleted_versions,
-                    )
+                return 0
 
-            for start in range(0, len(job_detail_rows), self.upsert_batch_size):
+            deleted_versions += self._run_with_retry(_write_stix_batch)
+
+        if self.only_keep_latest_version and stix_rows:
+            log.info(
+                "taxii2.add_objects.prune_latest_only",
+                api_root_id=str(api_root_id),
+                collection_id=str(collection_id),
+                object_count=len({row["id"] for row in stix_rows}),
+                deleted_versions=deleted_versions,
+            )
+
+        for start in range(0, len(job_detail_rows), self.upsert_batch_size):
+            batch = job_detail_rows[start : start + self.upsert_batch_size]
+
+            def _write_job_detail_batch(batch=batch):
                 self.db.session.execute(
-                    taxii2models.JobDetail.__table__.insert(),
-                    job_detail_rows[start : start + self.upsert_batch_size],
+                    taxii2models.JobDetail.__table__.insert(), batch
                 )
 
-            total_count = len(objects)
-            success_count = total_count
-            completed_timestamp = datetime.datetime.now(datetime.timezone.utc)
+            self._run_with_retry(_write_job_detail_batch)
+
+        total_count = len(objects)
+        success_count = total_count
+        completed_timestamp = datetime.datetime.now(datetime.timezone.utc)
+
+        def _complete_job():
             self.db.session.query(taxii2models.Job).filter(
-                taxii2models.Job.id == job.id
+                taxii2models.Job.id == job_id
             ).update(
                 {
                     taxii2models.Job.status: "complete",
@@ -1291,16 +1306,20 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 synchronize_session=False,
             )
 
-            job.status = "complete"
-            job.completed_timestamp = completed_timestamp
-            job.total_count = total_count
-            job.success_count = success_count
-            job.failure_count = 0
-            job.pending_count = 0
-            self.db.session.flush()
-            return self._job_and_details_to_entity(job, job_details)
+        self._run_with_retry(_complete_job)
 
-        return self._run_with_retry(_work)
+        job = taxii2models.Job(
+            id=job_id,
+            api_root_id=api_root_id,
+            status="complete",
+            request_timestamp=request_timestamp,
+            completed_timestamp=completed_timestamp,
+            total_count=total_count,
+            success_count=success_count,
+            failure_count=0,
+            pending_count=0,
+        )
+        return self._job_and_details_to_entity(job, job_details)
 
     def get_object(
         self,
@@ -1388,11 +1407,12 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             match_version = ["all"]
         unique_ids = sorted(set(object_ids))
 
-        def _work():
-            self._lock_objects(collection_id, unique_ids)
-            deleted = 0
-            for start in range(0, len(unique_ids), self.delete_batch_size):
-                batch = unique_ids[start : start + self.delete_batch_size]
+        deleted = 0
+        for start in range(0, len(unique_ids), self.delete_batch_size):
+            batch = unique_ids[start : start + self.delete_batch_size]
+
+            def _delete_batch(batch=batch):
+                self._lock_objects(collection_id, batch)
                 query, _ = self._filtered_objects_query(
                     collection_id=collection_id,
                     match_id=batch,
@@ -1400,10 +1420,11 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     match_spec_version=match_spec_version,
                     ordered=False,
                 )
-                deleted += query.delete(synchronize_session=False)
-            return deleted
+                return query.delete(synchronize_session=False)
 
-        return self._run_with_retry(_work)
+            deleted += self._run_with_retry(_delete_batch)
+
+        return deleted
 
     def get_versions(
         self,
