@@ -44,6 +44,8 @@ setup(
             'opentaxii-add-api-root = opentaxii.cli.persistence:add_api_root',
             'opentaxii-add-collection = opentaxii.cli.persistence:add_collection',
             'opentaxii-job-cleanup = opentaxii.cli.persistence:job_cleanup',
+            'opentaxii-db-upgrade = opentaxii.cli.database:database_upgrade',
+            'opentaxii-async-queue = opentaxii.async_worker:async_queue_worker',
         ]
     },
     install_requires=install_requires,

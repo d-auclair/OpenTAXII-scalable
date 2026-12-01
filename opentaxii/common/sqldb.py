@@ -1,6 +1,7 @@
 import time
 from typing import ClassVar, Type
 
+import sqlalchemy
 from sqlalchemy.exc import OperationalError
 
 from opentaxii.sqldb_helper import SQLAlchemyDB
@@ -13,6 +14,7 @@ except ImportError:
 
 class BaseSQLDatabaseAPI:
     BASEMODEL: ClassVar[Type[DeclarativeMeta]]
+    SCHEMA_COMPONENT: ClassVar[str | None] = None
 
     def __init__(self, db_connection, create_tables=False, **engine_parameters):
         super().__init__()
@@ -25,7 +27,24 @@ class BaseSQLDatabaseAPI:
             },
             **engine_parameters,
         )
-        if create_tables:
+        fresh_database = False
+        if create_tables and self.SCHEMA_COMPONENT:
+            table_names = list(self.BASEMODEL.metadata.tables)
+            inspector = sqlalchemy.inspect(self.db.engine)
+            fresh_database = not any(
+                inspector.has_table(table_name) for table_name in table_names
+            )
+        if self.SCHEMA_COMPONENT:
+            from opentaxii.schema import upgrade_schema, validate_schema
+
+            # Creating a genuinely empty database establishes the current
+            # baseline. Existing databases are never changed at startup and
+            # must be upgraded explicitly with opentaxii-db-upgrade.
+            if fresh_database:
+                self.db.create_all_tables()
+                upgrade_schema(self.db.engine, self.SCHEMA_COMPONENT)
+            validate_schema(self.db.engine, self.SCHEMA_COMPONENT)
+        if create_tables and not fresh_database:
             self.db.create_all_tables()
 
     def init_app(self, app):
@@ -56,8 +75,7 @@ class BaseSQLDatabaseAPI:
             except OperationalError as error:
                 self.db.session.rollback()
                 attempts += 1
-                pgcode = str(getattr(error.orig, "pgcode", "") or "")
-                if pgcode not in ("40001", "40P01") or attempts >= max_attempts:
+                if not self._is_retryable(error) or attempts >= max_attempts:
                     raise
                 time.sleep(base_delay * attempts)
             except Exception:
@@ -76,8 +94,7 @@ class BaseSQLDatabaseAPI:
             except OperationalError as error:
                 self.db.session.rollback()
                 attempts += 1
-                pgcode = str(getattr(error.orig, "pgcode", "") or "")
-                if pgcode not in ("40001", "40P01") or attempts >= max_attempts:
+                if not self._is_retryable(error) or attempts >= max_attempts:
                     raise
                 time.sleep(base_delay * attempts)
             except Exception:

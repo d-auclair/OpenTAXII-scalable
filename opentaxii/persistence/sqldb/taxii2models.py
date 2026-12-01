@@ -172,3 +172,109 @@ class STIXObject(Base):
     def from_entity(cls, entity: entities.STIXObject):
         """Generate database model from input entity."""
         return cls(**entity.to_dict())
+
+
+class AsyncQueueCapacity(Base):
+    """Global admission counters for the durable asynchronous queue."""
+
+    __tablename__ = "opentaxii_async_queue_capacity"
+
+    id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+    queued_bytes = sqlalchemy.Column(sqlalchemy.BigInteger, nullable=False, default=0)
+    failed_bytes = sqlalchemy.Column(sqlalchemy.BigInteger, nullable=False, default=0)
+
+
+class AsyncQueueCollection(Base):
+    """Per-collection FIFO sequence and outstanding-task counter."""
+
+    __tablename__ = "opentaxii_async_queue_collection"
+
+    collection_id = sqlalchemy.Column(
+        GUID,
+        sqlalchemy.ForeignKey("opentaxii_collection.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    next_sequence = sqlalchemy.Column(sqlalchemy.BigInteger, nullable=False, default=0)
+    outstanding_tasks = sqlalchemy.Column(
+        sqlalchemy.Integer, nullable=False, default=0
+    )
+
+
+class AsyncQueueTask(Base):
+    """A durable mutation and its worker lease/checkpoint state."""
+
+    __tablename__ = "opentaxii_async_queue_task"
+
+    id = sqlalchemy.Column(GUID, primary_key=True, default=uuid.uuid4)
+    job_id = sqlalchemy.Column(
+        GUID,
+        sqlalchemy.ForeignKey("opentaxii_job.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    collection_id = sqlalchemy.Column(
+        GUID,
+        sqlalchemy.ForeignKey("opentaxii_collection.id"),
+        nullable=False,
+        index=True,
+    )
+    sequence = sqlalchemy.Column(sqlalchemy.BigInteger, nullable=False)
+    operation = sqlalchemy.Column(sqlalchemy.String(16), nullable=False)
+    state = sqlalchemy.Column(sqlalchemy.String(16), nullable=False, index=True)
+    payload_size = sqlalchemy.Column(sqlalchemy.BigInteger, nullable=False)
+    record_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=False)
+    checkpoint = sqlalchemy.Column(sqlalchemy.Integer, nullable=False, default=0)
+    affected_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=False, default=0)
+    attempt_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=False, default=0)
+    queued_at = sqlalchemy.Column(UTCDateTime, nullable=False, index=True)
+    started_at = sqlalchemy.Column(UTCDateTime)
+    completed_at = sqlalchemy.Column(UTCDateTime, index=True)
+    available_at = sqlalchemy.Column(UTCDateTime, nullable=False, index=True)
+    lease_owner = sqlalchemy.Column(sqlalchemy.String(200))
+    lease_token = sqlalchemy.Column(GUID)
+    lease_until = sqlalchemy.Column(UTCDateTime, index=True)
+    last_error = sqlalchemy.Column(sqlalchemy.Text)
+
+    __table_args__ = (
+        sqlalchemy.UniqueConstraint(collection_id, sequence),
+        sqlalchemy.Index(
+            "ix_opentaxii_async_queue_claim",
+            state,
+            available_at,
+            queued_at,
+        ),
+    )
+
+
+class AsyncQueuePayload(Base):
+    """Opaque request payload kept separately for immediate terminal cleanup."""
+
+    __tablename__ = "opentaxii_async_queue_payload"
+
+    task_id = sqlalchemy.Column(
+        GUID,
+        sqlalchemy.ForeignKey("opentaxii_async_queue_task.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    payload = sqlalchemy.Column(sqlalchemy.LargeBinary, nullable=False)
+
+
+class AsyncQueueFailure(Base):
+    """Terminal-failure archive; metadata remains if payload retention expires."""
+
+    __tablename__ = "opentaxii_async_queue_failure"
+
+    id = sqlalchemy.Column(GUID, primary_key=True)
+    job_id = sqlalchemy.Column(GUID, nullable=False, index=True)
+    collection_id = sqlalchemy.Column(GUID, nullable=False, index=True)
+    operation = sqlalchemy.Column(sqlalchemy.String(16), nullable=False)
+    payload = sqlalchemy.Column(sqlalchemy.LargeBinary)
+    payload_size = sqlalchemy.Column(sqlalchemy.BigInteger, nullable=False, default=0)
+    record_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=False)
+    checkpoint = sqlalchemy.Column(sqlalchemy.Integer, nullable=False)
+    affected_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=False, default=0)
+    attempt_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=False, default=0)
+    queued_at = sqlalchemy.Column(UTCDateTime, nullable=False)
+    started_at = sqlalchemy.Column(UTCDateTime)
+    failed_at = sqlalchemy.Column(UTCDateTime, nullable=False, index=True)
+    error = sqlalchemy.Column(sqlalchemy.Text, nullable=False)

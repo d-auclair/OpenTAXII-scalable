@@ -1,6 +1,6 @@
 import datetime
 import uuid
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import structlog
 
@@ -515,17 +515,23 @@ class Taxii2PersistenceManager:
         api_root_id: uuid.UUID,
         collection_id_or_alias: str,
         data: Dict,
+        payload_bytes: Optional[bytes] = None,
     ) -> Job:
         collection = self.get_collection(
             api_root_id=api_root_id, collection_id_or_alias=collection_id_or_alias
         )
         if not collection.can_write(context.account):
             raise NoWritePermission()
-        job = self.api.add_objects(
+        kwargs = dict(
             api_root_id=api_root_id,
             collection_id=collection.id,
             objects=data["objects"],
         )
+        if payload_bytes is not None and getattr(
+            self.api, "async_queue", {}
+        ).get("enabled"):
+            kwargs["payload_bytes"] = payload_bytes
+        job = self.api.add_objects(**kwargs)
         return job
 
     def get_object(
@@ -564,7 +570,8 @@ class Taxii2PersistenceManager:
         object_id: str,
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
-    ) -> None:
+        logical_payload_size: Optional[int] = None,
+    ) -> Union[int, Job]:
         collection = self.get_collection(
             api_root_id=api_root_id, collection_id_or_alias=collection_id_or_alias
         )
@@ -578,12 +585,15 @@ class Taxii2PersistenceManager:
             raise NoReadPermission
         if not collection.can_write(context.account):
             raise NoWritePermission
-        return self.api.delete_object(
+        kwargs = dict(
             collection_id=collection.id,
             object_id=object_id,
             match_version=match_version,
             match_spec_version=match_spec_version,
         )
+        if getattr(self.api, "async_queue", {}).get("enabled"):
+            kwargs["logical_payload_size"] = logical_payload_size
+        return self.api.delete_object(**kwargs)
 
     def delete_objects(
         self,
@@ -592,7 +602,8 @@ class Taxii2PersistenceManager:
         object_ids: List[str],
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
-    ) -> int:
+        logical_payload_size: Optional[int] = None,
+    ) -> Union[int, Job]:
         collection = self.get_collection(
             api_root_id=api_root_id, collection_id_or_alias=collection_id_or_alias
         )
@@ -604,12 +615,15 @@ class Taxii2PersistenceManager:
             raise NoReadPermission
         if not collection.can_write(context.account):
             raise NoWritePermission
-        return self.api.delete_objects(
+        kwargs = dict(
             collection_id=collection.id,
             object_ids=object_ids,
             match_version=match_version,
             match_spec_version=match_spec_version,
         )
+        if getattr(self.api, "async_queue", {}).get("enabled"):
+            kwargs["logical_payload_size"] = logical_payload_size
+        return self.api.delete_objects(**kwargs)
 
     def get_versions(
         self,

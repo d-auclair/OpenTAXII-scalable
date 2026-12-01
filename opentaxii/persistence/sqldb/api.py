@@ -2,6 +2,10 @@ import base64
 import datetime
 import hashlib
 import json
+import select as select_module
+import socket
+import threading
+import time
 import uuid
 from functools import reduce
 from typing import Dict, List, Optional, Tuple, no_type_check
@@ -17,6 +21,7 @@ from sqlalchemy.orm import Query, aliased, load_only
 
 from opentaxii.common.sqldb import BaseSQLDatabaseAPI
 from opentaxii.persistence import OpenTAXII2PersistenceAPI, OpenTAXIIPersistenceAPI
+from opentaxii.persistence.async_queue import AsyncQueueFull, AsyncQueueLeaseLost
 from opentaxii.persistence.sqldb import taxii2models
 from opentaxii.taxii2 import entities
 from opentaxii.taxii2.utils import get_object_version
@@ -39,6 +44,20 @@ log = structlog.getLogger(__name__)
 YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
+DEFAULT_ASYNC_QUEUE = {
+    "enabled": False,
+    "workers": 2,
+    "depth": 16,
+    "max_queued_bytes": 10 * 1024 * 1024 * 1024,
+    "lease_seconds": 900,
+    "renewal_seconds": 180,
+    "poll_interval_seconds": 15,
+    "retry_after_seconds": 60,
+    "max_retry_delay_seconds": 300,
+    "status_retention_hours": 24,
+    "failure_retention_hours": 168,
+    "max_failure_bytes": 10 * 1024 * 1024 * 1024,
+}
 
 
 class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
@@ -60,6 +79,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
     """
 
     BASEMODEL = Base
+    SCHEMA_COMPONENT = "taxii1"
 
     def _read(self, callback):
         try:
@@ -518,6 +538,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
 
 class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
     BASEMODEL = taxii2models.Base
+    SCHEMA_COMPONENT = "taxii2"
 
     def __init__(
         self,
@@ -526,6 +547,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         upsert_batch_size=DEFAULT_UPSERT_BATCH_SIZE,
         delete_batch_size=DEFAULT_DELETE_BATCH_SIZE,
         only_keep_latest_version=False,
+        async_queue=None,
         verify_indexes=True,
         require_indexes=False,
         **engine_parameters,
@@ -534,8 +556,19 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self.upsert_batch_size = max(1, int(upsert_batch_size))
         self.delete_batch_size = max(1, int(delete_batch_size))
         self.only_keep_latest_version = bool(only_keep_latest_version)
+        self.configure_async_queue(async_queue or {})
         if verify_indexes:
             self._verify_required_indexes(require_indexes=bool(require_indexes))
+
+    def configure_async_queue(self, settings=None):
+        """Apply normalized durable-queue settings from server configuration."""
+
+        configured = dict(DEFAULT_ASYNC_QUEUE)
+        configured.update(settings or {})
+        configured["enabled"] = bool(configured["enabled"])
+        for key in configured.keys() - {"enabled"}:
+            configured[key] = max(1, int(configured[key]))
+        self.async_queue = configured
 
     def _verify_required_indexes(self, require_indexes: bool = False) -> None:
         """Check indexes required by pagination, latest-version reads and upserts."""
@@ -1199,9 +1232,164 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             next_param,
         )
 
-    def add_objects(
-        self, api_root_id: uuid.UUID, collection_id: uuid.UUID, objects: List[Dict]
+    def _database_now(self):
+        """Return database time normalized to an aware UTC datetime."""
+
+        value = self.db.session.execute(sqlalchemy.select(func.now())).scalar_one()
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.timezone.utc)
+        return value.astimezone(datetime.timezone.utc)
+
+    def _enqueue_mutation(
+        self,
+        api_root_id: uuid.UUID,
+        collection_id: uuid.UUID,
+        operation: str,
+        record_count: int,
+        payload_data: Dict,
+        payload_bytes: Optional[bytes] = None,
+        logical_payload_size: Optional[int] = None,
     ) -> entities.Job:
+        """Atomically admit one durable mutation and return its TAXII status."""
+
+        payload = payload_bytes or json.dumps(
+            payload_data, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        payload_size = max(len(payload), logical_payload_size or 0)
+        job_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+
+        def _admit():
+            now = self._database_now()
+            capacity = (
+                self.db.session.query(taxii2models.AsyncQueueCapacity)
+                .filter(taxii2models.AsyncQueueCapacity.id == 1)
+                .with_for_update()
+                .one()
+            )
+            # The real collection row is a portable serialization point for
+            # lazily creating its FIFO counter row.
+            (
+                self.db.session.query(taxii2models.Collection.id)
+                .filter(taxii2models.Collection.id == collection_id)
+                .with_for_update()
+                .one()
+            )
+            queue_collection = self.db.session.query(
+                taxii2models.AsyncQueueCollection
+            ).get(collection_id)
+            if queue_collection is None:
+                queue_collection = taxii2models.AsyncQueueCollection(
+                    collection_id=collection_id,
+                    next_sequence=0,
+                    outstanding_tasks=0,
+                )
+                self.db.session.add(queue_collection)
+                self.db.session.flush()
+            if queue_collection.outstanding_tasks >= self.async_queue["depth"]:
+                log.warning(
+                    "taxii2.async_queue.admission_rejected",
+                    scope="collection",
+                    collection_id=str(collection_id),
+                )
+                raise AsyncQueueFull(
+                    "collection", self.async_queue["retry_after_seconds"]
+                )
+            if (
+                capacity.queued_bytes + payload_size
+                > self.async_queue["max_queued_bytes"]
+            ):
+                log.warning(
+                    "taxii2.async_queue.admission_rejected",
+                    scope="global",
+                    collection_id=str(collection_id),
+                )
+                raise AsyncQueueFull(
+                    "global", self.async_queue["retry_after_seconds"]
+                )
+
+            sequence = queue_collection.next_sequence
+            queue_collection.next_sequence += 1
+            queue_collection.outstanding_tasks += 1
+            capacity.queued_bytes += payload_size
+            self.db.session.add(
+                taxii2models.Job(
+                    id=job_id,
+                    api_root_id=api_root_id,
+                    status="pending",
+                    request_timestamp=now,
+                    total_count=record_count,
+                    success_count=0,
+                    failure_count=0,
+                    pending_count=record_count,
+                )
+            )
+            self.db.session.add(
+                taxii2models.AsyncQueueTask(
+                    id=task_id,
+                    job_id=job_id,
+                    collection_id=collection_id,
+                    sequence=sequence,
+                    operation=operation,
+                    state="queued",
+                    payload_size=payload_size,
+                    record_count=record_count,
+                    checkpoint=0,
+                    affected_count=0,
+                    attempt_count=0,
+                    queued_at=now,
+                    available_at=now,
+                )
+            )
+            self.db.session.add(
+                taxii2models.AsyncQueuePayload(task_id=task_id, payload=payload)
+            )
+            if self.db.engine.dialect.name == "postgresql":
+                self.db.session.execute(
+                    sqlalchemy.text(
+                        "SELECT pg_notify('opentaxii_async_queue', :collection_id)"
+                    ),
+                    {"collection_id": str(collection_id)},
+                )
+            return now
+
+        request_timestamp = self._run_with_retry(_admit)
+        log.info(
+            "taxii2.async_queue.admitted",
+            task_id=str(task_id),
+            job_id=str(job_id),
+            collection_id=str(collection_id),
+            operation=operation,
+            records=record_count,
+            payload_bytes=payload_size,
+        )
+        return entities.Job(
+            id=job_id,
+            api_root_id=api_root_id,
+            status="pending",
+            request_timestamp=request_timestamp,
+            total_count=record_count,
+            success_count=0,
+            failure_count=0,
+            pending_count=record_count,
+        )
+
+    def add_objects(
+        self,
+        api_root_id: uuid.UUID,
+        collection_id: uuid.UUID,
+        objects: List[Dict],
+        payload_bytes: Optional[bytes] = None,
+    ) -> entities.Job:
+        if self.async_queue["enabled"]:
+            return self._enqueue_mutation(
+                api_root_id,
+                collection_id,
+                "upsert",
+                len(objects),
+                {"objects": objects},
+                payload_bytes=payload_bytes,
+            )
         request_timestamp = datetime.datetime.now(datetime.timezone.utc)
         job_id = uuid.uuid4()
         job_row = {
@@ -1388,12 +1576,14 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         object_id: str,
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
-    ) -> None:
-        self.delete_objects(
+        logical_payload_size: Optional[int] = None,
+    ):
+        return self.delete_objects(
             collection_id=collection_id,
             object_ids=[object_id],
             match_version=match_version,
             match_spec_version=match_spec_version,
+            logical_payload_size=logical_payload_size,
         )
 
     def delete_objects(
@@ -1402,10 +1592,31 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         object_ids: List[str],
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
-    ) -> int:
+        logical_payload_size: Optional[int] = None,
+    ):
         if match_version is None:
             match_version = ["all"]
         unique_ids = sorted(set(object_ids))
+
+        if self.async_queue["enabled"]:
+            api_root_id = (
+                self.db.session.query(taxii2models.Collection.api_root_id)
+                .filter(taxii2models.Collection.id == collection_id)
+                .scalar()
+            )
+            self.db.session.remove()
+            return self._enqueue_mutation(
+                api_root_id,
+                collection_id,
+                "delete",
+                len(unique_ids),
+                {
+                    "object_ids": unique_ids,
+                    "match_version": match_version,
+                    "match_spec_version": match_spec_version,
+                },
+                logical_payload_size=logical_payload_size,
+            )
 
         deleted = 0
         for start in range(0, len(unique_ids), self.delete_batch_size):
@@ -1425,6 +1636,602 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             deleted += self._run_with_retry(_delete_batch)
 
         return deleted
+
+    def claim_async_task(self, owner: Optional[str] = None):
+        """Atomically claim the oldest eligible head task from any collection."""
+
+        owner = owner or f"{socket.gethostname()}:{uuid.uuid4()}"
+
+        def _claim():
+            now = self._database_now()
+            earlier = aliased(taxii2models.AsyncQueueTask)
+            task = taxii2models.AsyncQueueTask
+            earlier_pending = (
+                self.db.session.query(earlier.id)
+                .filter(
+                    earlier.collection_id == task.collection_id,
+                    earlier.sequence < task.sequence,
+                    earlier.state.in_(("queued", "retry", "processing")),
+                )
+                .exists()
+            )
+            eligible = or_(
+                and_(
+                    task.state.in_(("queued", "retry")),
+                    task.available_at <= now,
+                ),
+                and_(task.state == "processing", task.lease_until < now),
+            )
+            query = (
+                self.db.session.query(task)
+                .filter(eligible, ~earlier_pending)
+                .order_by(task.queued_at, task.collection_id, task.sequence)
+            )
+            if self.db.engine.dialect.name == "postgresql":
+                query = query.with_for_update(skip_locked=True)
+            else:
+                query = query.with_for_update()
+            row = query.first()
+            if row is None:
+                return None
+
+            token = uuid.uuid4()
+            row.state = "processing"
+            row.lease_owner = owner
+            row.lease_token = token
+            row.lease_until = now + datetime.timedelta(
+                seconds=self.async_queue["lease_seconds"]
+            )
+            row.attempt_count += 1
+            if row.started_at is None:
+                row.started_at = now
+            payload = (
+                self.db.session.query(taxii2models.AsyncQueuePayload.payload)
+                .filter(taxii2models.AsyncQueuePayload.task_id == row.id)
+                .scalar()
+            )
+            job = self.db.session.query(taxii2models.Job).get(row.job_id)
+            return {
+                "id": row.id,
+                "job_id": row.job_id,
+                "collection_id": row.collection_id,
+                "operation": row.operation,
+                "checkpoint": row.checkpoint,
+                "affected_count": row.affected_count,
+                "record_count": row.record_count,
+                "attempt_count": row.attempt_count,
+                "token": token,
+                "payload": payload,
+                "request_timestamp": job.request_timestamp,
+            }
+
+        claimed = self._run_with_retry(_claim)
+        if claimed is not None:
+            log.info(
+                "taxii2.async_queue.claimed",
+                task_id=str(claimed["id"]),
+                collection_id=str(claimed["collection_id"]),
+                operation=claimed["operation"],
+                attempt=claimed["attempt_count"],
+            )
+        return claimed
+
+    def _owned_task(self, task_id, token):
+        row = (
+            self.db.session.query(taxii2models.AsyncQueueTask)
+            .filter(
+                taxii2models.AsyncQueueTask.id == task_id,
+                taxii2models.AsyncQueueTask.state == "processing",
+                taxii2models.AsyncQueueTask.lease_token == token,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            raise AsyncQueueLeaseLost(str(task_id))
+        return row
+
+    def renew_async_task(self, task_id, token):
+        """Renew a task lease using database time and its fencing token."""
+
+        def _renew():
+            row = self._owned_task(task_id, token)
+            row.lease_until = self._database_now() + datetime.timedelta(
+                seconds=self.async_queue["lease_seconds"]
+            )
+
+        self._run_with_retry(_renew)
+
+    def _async_upsert_rows(self, collection_id, objects, request_timestamp):
+        exclude = ("id", "type", "spec_version")
+        rows = []
+        for obj in objects:
+            rows.append(
+                {
+                    "id": obj["id"],
+                    "collection_id": collection_id,
+                    "type": obj["id"].split("--")[0],
+                    "spec_version": obj["spec_version"],
+                    "date_added": request_timestamp,
+                    "version": get_object_version(obj),
+                    "serialized_data": {
+                        key: value for key, value in obj.items() if key not in exclude
+                    },
+                }
+            )
+        rows.sort(key=lambda row: (row["id"], row["version"]))
+        return rows
+
+    def _process_async_upsert(self, claimed, data):
+        rows = self._async_upsert_rows(
+            claimed["collection_id"], data["objects"], claimed["request_timestamp"]
+        )
+        for start in range(
+            claimed["checkpoint"], len(rows), self.upsert_batch_size
+        ):
+            batch = rows[start : start + self.upsert_batch_size]
+            end = start + len(batch)
+
+            def _write_batch():
+                task = self._owned_task(claimed["id"], claimed["token"])
+                self._lock_objects(
+                    claimed["collection_id"], [row["id"] for row in batch]
+                )
+                self._insert_stix_rows(batch)
+                affected = len(batch)
+                if self.only_keep_latest_version:
+                    self._prune_old_versions(
+                        claimed["collection_id"], [row["id"] for row in batch]
+                    )
+                now = self._database_now()
+                task.checkpoint = end
+                task.affected_count += affected
+                task.lease_until = now + datetime.timedelta(
+                    seconds=self.async_queue["lease_seconds"]
+                )
+                self.db.session.query(taxii2models.Job).filter(
+                    taxii2models.Job.id == task.job_id
+                ).update(
+                    {
+                        taxii2models.Job.success_count: end,
+                        taxii2models.Job.pending_count: task.record_count - end,
+                    },
+                    synchronize_session=False,
+                )
+
+            self._run_with_retry(_write_batch)
+
+    def _process_async_delete(self, claimed, data):
+        object_ids = sorted(set(data["object_ids"]))
+        match_version = data.get("match_version") or ["all"]
+        match_spec_version = data.get("match_spec_version")
+        for start in range(
+            claimed["checkpoint"], len(object_ids), self.delete_batch_size
+        ):
+            batch = object_ids[start : start + self.delete_batch_size]
+            end = start + len(batch)
+
+            def _delete_batch():
+                task = self._owned_task(claimed["id"], claimed["token"])
+                self._lock_objects(claimed["collection_id"], batch)
+                query, _ = self._filtered_objects_query(
+                    collection_id=claimed["collection_id"],
+                    match_id=batch,
+                    match_version=match_version,
+                    match_spec_version=match_spec_version,
+                    ordered=False,
+                )
+                deleted = query.delete(synchronize_session=False)
+                now = self._database_now()
+                task.checkpoint = end
+                task.affected_count += deleted
+                task.lease_until = now + datetime.timedelta(
+                    seconds=self.async_queue["lease_seconds"]
+                )
+                self.db.session.query(taxii2models.Job).filter(
+                    taxii2models.Job.id == task.job_id
+                ).update(
+                    {
+                        taxii2models.Job.success_count: end,
+                        taxii2models.Job.pending_count: task.record_count - end,
+                    },
+                    synchronize_session=False,
+                )
+
+            self._run_with_retry(_delete_batch)
+
+    def _lock_queue_terminal_rows(self, claimed):
+        capacity = (
+            self.db.session.query(taxii2models.AsyncQueueCapacity)
+            .filter(taxii2models.AsyncQueueCapacity.id == 1)
+            .with_for_update()
+            .one()
+        )
+        queue_collection = (
+            self.db.session.query(taxii2models.AsyncQueueCollection)
+            .filter(
+                taxii2models.AsyncQueueCollection.collection_id
+                == claimed["collection_id"]
+            )
+            .with_for_update()
+            .one()
+        )
+        task = self._owned_task(claimed["id"], claimed["token"])
+        return capacity, queue_collection, task
+
+    def _complete_async_task(self, claimed):
+        def _complete():
+            capacity, queue_collection, task = self._lock_queue_terminal_rows(
+                claimed
+            )
+            now = self._database_now()
+            task.state = "complete"
+            task.completed_at = now
+            task.lease_owner = None
+            task.lease_token = None
+            task.lease_until = None
+            self.db.session.query(taxii2models.AsyncQueuePayload).filter(
+                taxii2models.AsyncQueuePayload.task_id == task.id
+            ).delete(synchronize_session=False)
+            capacity.queued_bytes = max(0, capacity.queued_bytes - task.payload_size)
+            queue_collection.outstanding_tasks = max(
+                0, queue_collection.outstanding_tasks - 1
+            )
+            self.db.session.query(taxii2models.Job).filter(
+                taxii2models.Job.id == task.job_id
+            ).update(
+                {
+                    taxii2models.Job.status: "complete",
+                    taxii2models.Job.completed_timestamp: now,
+                    taxii2models.Job.success_count: task.record_count,
+                    taxii2models.Job.failure_count: 0,
+                    taxii2models.Job.pending_count: 0,
+                },
+                synchronize_session=False,
+            )
+
+        self._run_with_retry(_complete)
+        log.info(
+            "taxii2.async_queue.completed",
+            task_id=str(claimed["id"]),
+            collection_id=str(claimed["collection_id"]),
+            operation=claimed["operation"],
+            records=claimed["record_count"],
+        )
+
+    def _retry_async_task(self, claimed, error):
+        def _retry():
+            task = self._owned_task(claimed["id"], claimed["token"])
+            now = self._database_now()
+            delay = min(
+                self.async_queue["max_retry_delay_seconds"],
+                2 ** min(task.attempt_count, 8),
+            )
+            task.state = "retry"
+            task.available_at = now + datetime.timedelta(seconds=delay)
+            task.lease_owner = None
+            task.lease_token = None
+            task.lease_until = None
+            task.last_error = str(error)[:8000]
+
+        self._run_with_retry(_retry)
+        log.warning(
+            "taxii2.async_queue.retry_scheduled",
+            task_id=str(claimed["id"]),
+            attempt=claimed["attempt_count"],
+            error=str(error),
+        )
+
+    def _trim_failure_payloads(self, capacity, required_bytes=0):
+        limit = self.async_queue["max_failure_bytes"]
+        while capacity.failed_bytes + required_bytes > limit:
+            archived = (
+                self.db.session.query(taxii2models.AsyncQueueFailure)
+                .filter(taxii2models.AsyncQueueFailure.payload.isnot(None))
+                .order_by(taxii2models.AsyncQueueFailure.failed_at)
+                .with_for_update()
+                .first()
+            )
+            if archived is None:
+                break
+            capacity.failed_bytes = max(
+                0, capacity.failed_bytes - archived.payload_size
+            )
+            archived.payload = None
+            archived.payload_size = 0
+
+    def _fail_async_task(self, claimed, error):
+        def _fail():
+            capacity, queue_collection, task = self._lock_queue_terminal_rows(
+                claimed
+            )
+            now = self._database_now()
+            payload_row = self.db.session.query(
+                taxii2models.AsyncQueuePayload
+            ).get(task.id)
+            payload = payload_row.payload if payload_row else None
+            archive_size = len(payload) if payload else 0
+            self._trim_failure_payloads(capacity, archive_size)
+            if capacity.failed_bytes + archive_size > self.async_queue[
+                "max_failure_bytes"
+            ]:
+                payload = None
+                archive_size = 0
+            self.db.session.add(
+                taxii2models.AsyncQueueFailure(
+                    id=task.id,
+                    job_id=task.job_id,
+                    collection_id=task.collection_id,
+                    operation=task.operation,
+                    payload=payload,
+                    payload_size=archive_size,
+                    record_count=task.record_count,
+                    checkpoint=task.checkpoint,
+                    affected_count=task.affected_count,
+                    attempt_count=task.attempt_count,
+                    queued_at=task.queued_at,
+                    started_at=task.started_at,
+                    failed_at=now,
+                    error=str(error)[:8000],
+                )
+            )
+            capacity.failed_bytes += archive_size
+            capacity.queued_bytes = max(0, capacity.queued_bytes - task.payload_size)
+            queue_collection.outstanding_tasks = max(
+                0, queue_collection.outstanding_tasks - 1
+            )
+            if payload_row:
+                self.db.session.delete(payload_row)
+            task.state = "failed"
+            task.completed_at = now
+            task.last_error = str(error)[:8000]
+            task.lease_owner = None
+            task.lease_token = None
+            task.lease_until = None
+            remaining = max(0, task.record_count - task.checkpoint)
+            self.db.session.query(taxii2models.Job).filter(
+                taxii2models.Job.id == task.job_id
+            ).update(
+                {
+                    taxii2models.Job.status: "complete",
+                    taxii2models.Job.completed_timestamp: now,
+                    taxii2models.Job.success_count: task.checkpoint,
+                    taxii2models.Job.failure_count: remaining,
+                    taxii2models.Job.pending_count: 0,
+                },
+                synchronize_session=False,
+            )
+
+        self._run_with_retry(_fail)
+        log.error(
+            "taxii2.async_queue.failed",
+            task_id=str(claimed["id"]),
+            collection_id=str(claimed["collection_id"]),
+            operation=claimed["operation"],
+            error=str(error),
+        )
+
+    def process_next_async_task(self, owner: Optional[str] = None) -> bool:
+        """Claim and process one mutation; return False when the queue is idle."""
+
+        claimed = self.claim_async_task(owner)
+        if claimed is None:
+            return False
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat():
+            while not heartbeat_stop.wait(self.async_queue["renewal_seconds"]):
+                try:
+                    self.renew_async_task(claimed["id"], claimed["token"])
+                except AsyncQueueLeaseLost:
+                    return
+                except Exception:
+                    log.exception(
+                        "taxii2.async_queue.heartbeat_failed",
+                        task_id=str(claimed["id"]),
+                    )
+
+        heartbeat = threading.Thread(
+            target=_heartbeat,
+            name=f"async-queue-heartbeat-{claimed['id']}",
+            daemon=True,
+        )
+        heartbeat.start()
+        try:
+            if claimed["payload"] is None:
+                raise ValueError("async queue payload is missing")
+            data = json.loads(claimed["payload"].decode("utf-8"))
+            self.renew_async_task(claimed["id"], claimed["token"])
+            if claimed["operation"] == "upsert":
+                self._process_async_upsert(claimed, data)
+            elif claimed["operation"] == "delete":
+                self._process_async_delete(claimed, data)
+            else:
+                raise ValueError(
+                    f"unsupported async operation {claimed['operation']!r}"
+                )
+            self._complete_async_task(claimed)
+        except AsyncQueueLeaseLost:
+            log.warning("taxii2.async_queue.lease_lost", task_id=str(claimed["id"]))
+        except sqlalchemy.exc.DBAPIError as error:
+            if error.connection_invalidated or isinstance(
+                error, (sqlalchemy.exc.OperationalError, sqlalchemy.exc.InterfaceError)
+            ):
+                log.exception(
+                    "taxii2.async_queue.transient_failure",
+                    task_id=str(claimed["id"]),
+                )
+                self._retry_async_task(claimed, error)
+            else:
+                log.exception(
+                    "taxii2.async_queue.terminal_database_failure",
+                    task_id=str(claimed["id"]),
+                )
+                self._fail_async_task(claimed, error)
+        except Exception as error:
+            log.exception(
+                "taxii2.async_queue.terminal_failure", task_id=str(claimed["id"])
+            )
+            self._fail_async_task(claimed, error)
+        finally:
+            heartbeat_stop.set()
+            heartbeat.join(timeout=2)
+        return True
+
+    def wait_for_async_task(self, timeout: Optional[int] = None):
+        """Wait for PostgreSQL NOTIFY, falling back to portable polling sleep."""
+
+        timeout = timeout or self.async_queue["poll_interval_seconds"]
+        if self.db.engine.dialect.name != "postgresql":
+            time.sleep(timeout)
+            return
+        connection = None
+        try:
+            connection = self.db.engine.raw_connection()
+            driver_connection = getattr(connection, "driver_connection", connection)
+            try:
+                driver_connection.autocommit = True
+            except (AttributeError, TypeError):
+                pass
+            cursor = driver_connection.cursor()
+            cursor.execute("LISTEN opentaxii_async_queue")
+            try:
+                driver_connection.commit()
+            except Exception:
+                pass
+            select_module.select([driver_connection], [], [], timeout)
+            poll = getattr(driver_connection, "poll", None)
+            if poll:
+                poll()
+            cursor.close()
+        except Exception:
+            log.warning("taxii2.async_queue.listen_failed", exc_info=True)
+            time.sleep(timeout)
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def async_queue_cleanup(self) -> Dict[str, int]:
+        """Expire compact status rows and retained terminal-failure payloads."""
+
+        def _cleanup():
+            now = self._database_now()
+            capacity = (
+                self.db.session.query(taxii2models.AsyncQueueCapacity)
+                .filter(taxii2models.AsyncQueueCapacity.id == 1)
+                .with_for_update()
+                .one()
+            )
+            failure_cutoff = now - datetime.timedelta(
+                hours=self.async_queue["failure_retention_hours"]
+            )
+            failures = (
+                self.db.session.query(taxii2models.AsyncQueueFailure)
+                .filter(
+                    taxii2models.AsyncQueueFailure.failed_at < failure_cutoff,
+                    taxii2models.AsyncQueueFailure.payload.isnot(None),
+                )
+                .with_for_update()
+                .all()
+            )
+            purged_bytes = sum(row.payload_size for row in failures)
+            for row in failures:
+                row.payload = None
+                row.payload_size = 0
+            capacity.failed_bytes = max(0, capacity.failed_bytes - purged_bytes)
+
+            active_states = ("queued", "retry", "processing")
+            active = (
+                self.db.session.query(
+                    taxii2models.AsyncQueueTask.collection_id,
+                    func.count(taxii2models.AsyncQueueTask.id),
+                    func.coalesce(
+                        func.sum(taxii2models.AsyncQueueTask.payload_size), 0
+                    ),
+                )
+                .filter(taxii2models.AsyncQueueTask.state.in_(active_states))
+                .group_by(taxii2models.AsyncQueueTask.collection_id)
+                .all()
+            )
+            expected_by_collection = {
+                collection_id: int(count) for collection_id, count, _ in active
+            }
+            expected_queued_bytes = sum(int(size) for _, _, size in active)
+            expected_failed_bytes = int(
+                self.db.session.query(
+                    func.coalesce(
+                        func.sum(taxii2models.AsyncQueueFailure.payload_size), 0
+                    )
+                ).scalar()
+            )
+            reconciled = 0
+            if (
+                capacity.queued_bytes != expected_queued_bytes
+                or capacity.failed_bytes != expected_failed_bytes
+            ):
+                log.error(
+                    "taxii2.async_queue.capacity_reconciled",
+                    queued_before=capacity.queued_bytes,
+                    queued_after=expected_queued_bytes,
+                    failed_before=capacity.failed_bytes,
+                    failed_after=expected_failed_bytes,
+                )
+                capacity.queued_bytes = expected_queued_bytes
+                capacity.failed_bytes = expected_failed_bytes
+                reconciled += 1
+            for queue_collection in self.db.session.query(
+                taxii2models.AsyncQueueCollection
+            ).with_for_update():
+                expected = expected_by_collection.get(
+                    queue_collection.collection_id, 0
+                )
+                if queue_collection.outstanding_tasks != expected:
+                    log.error(
+                        "taxii2.async_queue.collection_depth_reconciled",
+                        collection_id=str(queue_collection.collection_id),
+                        before=queue_collection.outstanding_tasks,
+                        after=expected,
+                    )
+                    queue_collection.outstanding_tasks = expected
+                    reconciled += 1
+
+            status_cutoff = now - datetime.timedelta(
+                hours=self.async_queue["status_retention_hours"]
+            )
+            jobs = (
+                self.db.session.query(taxii2models.Job)
+                .filter(
+                    taxii2models.Job.status == "complete",
+                    taxii2models.Job.completed_timestamp < status_cutoff,
+                )
+                .all()
+            )
+            job_ids = [job.id for job in jobs]
+            if job_ids:
+                task_ids = [
+                    task_id
+                    for (task_id,) in self.db.session.query(
+                        taxii2models.AsyncQueueTask.id
+                    )
+                    .filter(taxii2models.AsyncQueueTask.job_id.in_(job_ids))
+                    .all()
+                ]
+                if task_ids:
+                    self.db.session.query(taxii2models.AsyncQueuePayload).filter(
+                        taxii2models.AsyncQueuePayload.task_id.in_(task_ids)
+                    ).delete(synchronize_session=False)
+                self.db.session.query(taxii2models.AsyncQueueTask).filter(
+                    taxii2models.AsyncQueueTask.job_id.in_(job_ids)
+                ).delete(synchronize_session=False)
+            for job in jobs:
+                self.db.session.delete(job)
+            return {
+                "jobs": len(jobs),
+                "failure_payloads": len(failures),
+                "reconciled": reconciled,
+            }
+
+        return self._run_with_retry(_cleanup)
 
     def get_versions(
         self,

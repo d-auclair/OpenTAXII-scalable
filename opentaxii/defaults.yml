@@ -27,6 +27,19 @@ taxii1:
 
 taxii2:
   only_keep_latest_version: false
+  async_queue:
+    enabled: false
+    workers: 2
+    depth: 16
+    max_queued_bytes: 10737418240
+    lease_seconds: 900
+    renewal_seconds: 180
+    poll_interval_seconds: 15
+    retry_after_seconds: 60
+    max_retry_delay_seconds: 300
+    status_retention_hours: 24
+    failure_retention_hours: 168
+    max_failure_bytes: 10737418240
   persistence_api:
     class: opentaxii.persistence.sqldb.Taxii2SQLDatabaseAPI
     parameters:

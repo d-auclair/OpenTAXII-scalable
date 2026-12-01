@@ -22,12 +22,14 @@ from werkzeug.exceptions import (
     UnsupportedMediaType,
 )
 
+from opentaxii.persistence.async_queue import AsyncQueueFull
 from opentaxii.persistence.exceptions import (
     DoesNotExistError,
     NoReadNoWritePermission,
     NoReadPermission,
     NoWritePermission,
 )
+from opentaxii.taxii2.entities import Job as Taxii2Job
 from opentaxii.taxii2.utils import taxii2_datetimeformat
 from opentaxii.taxii2.validation import (
     validate_delete_envelope,
@@ -447,6 +449,14 @@ class TAXII2Server(BaseTAXIIServer):
             api.only_keep_latest_version = bool(
                 config.get("only_keep_latest_version", False)
             )
+        async_queue = config.get("async_queue") or {}
+        if async_queue.get("enabled") and not hasattr(api, "configure_async_queue"):
+            raise RuntimeError(
+                "taxii2.async_queue is not supported by the configured "
+                "persistence backend"
+            )
+        if hasattr(api, "configure_async_queue"):
+            api.configure_async_queue(async_queue)
         self.persistence = Taxii2PersistenceManager(server=self, api=api)
         self.setup_endpoint_mapping()
 
@@ -770,6 +780,7 @@ class TAXII2Server(BaseTAXIIServer):
 
     def objects_post_handler(self, api_root_id: uuid.UUID, collection_id_or_alias: str):
         try:
+            payload_bytes = request.get_data(cache=True)
             parsed_data = request.get_json()
             validate_envelope(
                 parsed_data,
@@ -789,7 +800,10 @@ class TAXII2Server(BaseTAXIIServer):
                 api_root_id=api_root_id,
                 collection_id_or_alias=collection_id_or_alias,
                 data=parsed_data,
+                payload_bytes=payload_bytes,
             )
+        except AsyncQueueFull as error:
+            return self._async_queue_full_response(error)
         except (DoesNotExistError, NoWritePermission):
             if context.account is None:
                 raise Unauthorized()
@@ -802,9 +816,22 @@ class TAXII2Server(BaseTAXIIServer):
             extra_headers=headers,
         )
 
+    @staticmethod
+    def _async_queue_full_response(error: AsyncQueueFull):
+        return make_taxii2_response(
+            {
+                "title": "Too Many Requests",
+                "description": str(error),
+                "http_status": "429",
+            },
+            429,
+            extra_headers={"Retry-After": str(error.retry_after)},
+        )
+
     def objects_delete_handler(
         self, api_root_id: uuid.UUID, collection_id_or_alias: str
     ):
+        payload_bytes = request.get_data(cache=True)
         object_ids = validate_delete_envelope(request.get_json())
         filter_params = validate_delete_filter_params(request.args)
         try:
@@ -812,8 +839,11 @@ class TAXII2Server(BaseTAXIIServer):
                 api_root_id=api_root_id,
                 collection_id_or_alias=collection_id_or_alias,
                 object_ids=object_ids,
+                logical_payload_size=len(payload_bytes),
                 **filter_params,
             )
+        except AsyncQueueFull as error:
+            return self._async_queue_full_response(error)
         except (DoesNotExistError, NoReadNoWritePermission):
             if context.account is None:
                 raise Unauthorized()
@@ -822,6 +852,8 @@ class TAXII2Server(BaseTAXIIServer):
             if context.account is None:
                 raise Unauthorized()
             raise Forbidden()
+        if isinstance(deleted, Taxii2Job):
+            return make_taxii2_response(deleted.as_taxii2_dict(), 202)
         return make_taxii2_response({"deleted": deleted})
 
     @register_handler(
@@ -897,12 +929,14 @@ class TAXII2Server(BaseTAXIIServer):
     ):
         filter_params = validate_delete_filter_params(request.args)
         try:
-            self.persistence.delete_object(
+            result = self.persistence.delete_object(
                 api_root_id=api_root_id,
                 collection_id_or_alias=collection_id_or_alias,
                 object_id=object_id,
                 **filter_params,
             )
+        except AsyncQueueFull as error:
+            return self._async_queue_full_response(error)
         except (DoesNotExistError, NoReadNoWritePermission):
             if context.account is None:
                 raise Unauthorized()
@@ -911,6 +945,8 @@ class TAXII2Server(BaseTAXIIServer):
             if context.account is None:
                 raise Unauthorized()
             raise Forbidden()
+        if isinstance(result, Taxii2Job):
+            return make_taxii2_response(result.as_taxii2_dict(), 202)
         return make_taxii2_response("")
 
     @register_handler(

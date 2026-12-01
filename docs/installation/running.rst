@@ -42,6 +42,69 @@ Example supervisord configuration file:
     autorestart = true
 
 
+Database upgrades
+=================
+
+``create_tables`` creates tables which do not exist, but it does not alter an
+existing table when the OpenTAXII schema changes. Upgrade configured SQL
+databases before starting a newer OpenTAXII release::
+
+    (venv) $ opentaxii-db-upgrade
+
+The command reads ``OPENTAXII_CONFIG`` in the same way as the server. An
+additional configuration file can be supplied explicitly::
+
+    (venv) $ opentaxii-db-upgrade --config /path/to/opentaxii.yml
+
+Use ``--check`` in deployment health checks or release automation. It performs
+no writes and exits non-zero if any configured SQL component is outdated::
+
+    (venv) $ opentaxii-db-upgrade --check
+
+Migrations are versioned separately for authentication, TAXII 1 persistence,
+and TAXII 2 persistence, even when those components share one physical
+database. Application processes validate registered schema versions at startup
+and report the upgrade command when a migration is required. Run upgrades once
+as a deployment or init step rather than concurrently in every Gunicorn or
+queue-worker process.
+
+
+Asynchronous TAXII 2 writes
+===========================
+
+Synchronous writes remain the default. To durably accept writes before doing
+database processing, enable the queue in the TAXII 2 configuration::
+
+    taxii2:
+      async_queue:
+        enabled: true
+        workers: 2
+        depth: 16
+        max_queued_bytes: 10737418240
+        lease_seconds: 900
+        renewal_seconds: 180
+        poll_interval_seconds: 15
+        retry_after_seconds: 60
+
+Run the migration before enabling the web or worker services, then start one
+dedicated worker pool::
+
+    (venv) $ opentaxii-db-upgrade
+    (venv) $ opentaxii-async-queue
+
+``opentaxii-async-queue --workers 4`` overrides the configured process count.
+The pool drains work immediately and waits only when no eligible task remains.
+PostgreSQL uses ``SKIP LOCKED`` and ``LISTEN/NOTIFY``; other SQLAlchemy
+backends use the portable locking and polling path. Do not start a worker pool
+inside each Gunicorn process.
+
+When a collection reaches ``depth``, only writes to that collection receive
+HTTP 429. ``max_queued_bytes`` is a deployment-wide logical safeguard. Both
+responses include the configured ``Retry-After`` value. Upserts and explicit
+deletes share one FIFO per collection, and successful queue payloads are
+removed as soon as their status is finalized.
+
+
 Using SSL/TLS
 =============
 
@@ -57,4 +120,3 @@ You can use multiple protocol bindings per service. That would tell OpenTAXII yo
 Continue to :doc:`Manage OpenTAXII <../usage/index>` pages to learn how to manage the OpenTAXII instance.
 
 .. vim: set spell spelllang=en:
-

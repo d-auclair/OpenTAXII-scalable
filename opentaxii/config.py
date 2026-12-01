@@ -65,6 +65,7 @@ class ServerConfig(dict):
         "public_discovery",
         "allow_custom_properties",
         "only_keep_latest_version",
+        "async_queue",
     )
     ALL_VALID_OPTIONS = VALID_BASE_OPTIONS + VALID_TAXII_OPTIONS + VALID_TAXII1_OPTIONS
 

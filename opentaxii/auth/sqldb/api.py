@@ -20,6 +20,7 @@ log = structlog.getLogger(__name__)
 class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
 
     BASEMODEL = Base
+    SCHEMA_COMPONENT = "auth"
 
     def __init__(
         self,

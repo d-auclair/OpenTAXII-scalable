@@ -4,8 +4,17 @@ from uuid import uuid4
 
 import pytest
 
+from opentaxii.persistence.async_queue import AsyncQueueFull
 from opentaxii.persistence.sqldb.api import Taxii2SQLDatabaseAPI
-from opentaxii.persistence.sqldb.taxii2models import Job, JobDetail, STIXObject
+from opentaxii.persistence.sqldb.taxii2models import (
+    AsyncQueueCapacity,
+    AsyncQueueFailure,
+    AsyncQueuePayload,
+    AsyncQueueTask,
+    Job,
+    JobDetail,
+    STIXObject,
+)
 from opentaxii.taxii2 import entities
 from opentaxii.taxii2.utils import get_object_version
 from tests.taxii2.utils import (
@@ -977,6 +986,109 @@ def test_add_objects_commits_each_write_batch(
 
     # Pending job, two object batches, two detail batches, completed job.
     assert commit.call_count == 6
+
+
+def test_async_queue_upsert_is_durable_and_updates_status(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    obj = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "pattern": "[ipv4-addr:value = '203.0.113.10']",
+        "pattern_type": "stix",
+        "created": "2024-01-01T00:00:00.000Z",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    taxii2_sqldb_api.configure_async_queue({"enabled": True})
+
+    job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [obj]
+    )
+
+    assert job.status == "pending"
+    assert taxii2_sqldb_api.db.session.query(AsyncQueuePayload).count() == 1
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+    stored_job = taxii2_sqldb_api.get_job_and_details(API_ROOTS[0].id, job.id)
+    assert stored_job.status == "complete"
+    assert stored_job.success_count == 1
+    assert taxii2_sqldb_api.db.session.query(STIXObject).filter(
+        STIXObject.id == obj["id"]
+    ).count() == 1
+    assert taxii2_sqldb_api.db.session.query(AsyncQueuePayload).count() == 0
+    capacity = taxii2_sqldb_api.db.session.query(AsyncQueueCapacity).get(1)
+    assert capacity.queued_bytes == 0
+
+
+def test_async_queue_preserves_collection_fifo_for_upsert_then_delete(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    obj = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "pattern": "[ipv4-addr:value = '203.0.113.11']",
+        "pattern_type": "stix",
+        "created": "2024-01-01T00:00:00.000Z",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    taxii2_sqldb_api.configure_async_queue({"enabled": True})
+    taxii2_sqldb_api.add_objects(API_ROOTS[0].id, COLLECTIONS[5].id, [obj])
+    taxii2_sqldb_api.delete_objects(COLLECTIONS[5].id, [obj["id"]])
+
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+    assert taxii2_sqldb_api.db.session.query(STIXObject).filter(
+        STIXObject.id == obj["id"]
+    ).count() == 1
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+    assert taxii2_sqldb_api.db.session.query(STIXObject).filter(
+        STIXObject.id == obj["id"]
+    ).count() == 0
+
+
+def test_async_queue_depth_is_enforced_per_collection(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.configure_async_queue({"enabled": True, "depth": 1})
+    obj = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "created": "2024-01-01T00:00:00.000Z",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    taxii2_sqldb_api.add_objects(API_ROOTS[0].id, COLLECTIONS[5].id, [obj])
+    with pytest.raises(AsyncQueueFull) as error:
+        taxii2_sqldb_api.add_objects(API_ROOTS[0].id, COLLECTIONS[5].id, [obj])
+    assert error.value.scope == "collection"
+    assert taxii2_sqldb_api.db.session.query(AsyncQueueTask).count() == 1
+
+
+def test_async_queue_terminal_failure_releases_collection_and_archives_payload(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.configure_async_queue({"enabled": True, "depth": 1})
+    invalid = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "modified": "not-a-timestamp",
+    }
+    failed_job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [invalid]
+    )
+
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+    status = taxii2_sqldb_api.get_job_and_details(API_ROOTS[0].id, failed_job.id)
+    assert status.status == "complete"
+    assert status.failure_count == 1
+    assert taxii2_sqldb_api.db.session.query(AsyncQueueFailure).count() == 1
+
+    valid = dict(invalid, modified="2024-01-01T00:00:00.000Z")
+    next_job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [valid]
+    )
+    assert next_job.status == "pending"
 
 
 def test_add_objects_only_keep_latest_version(taxii2_sqldb_api: Taxii2SQLDatabaseAPI):
