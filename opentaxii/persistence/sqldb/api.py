@@ -1325,6 +1325,11 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     pending_count=record_count,
                 )
             )
+            # These models intentionally have no ORM relationships. Flush each
+            # parent before adding its child so every backend observes the FK
+            # order Job -> Task -> Payload. Flushes remain part of this single
+            # admission transaction and do not weaken atomicity.
+            self.db.session.flush()
             self.db.session.add(
                 taxii2models.AsyncQueueTask(
                     id=task_id,
@@ -1342,6 +1347,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     available_at=now,
                 )
             )
+            self.db.session.flush()
             self.db.session.add(
                 taxii2models.AsyncQueuePayload(task_id=task_id, payload=payload)
             )

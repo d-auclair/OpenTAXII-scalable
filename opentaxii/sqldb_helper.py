@@ -1,7 +1,8 @@
+import os
 from contextvars import ContextVar
 from threading import get_ident
 
-from sqlalchemy import engine, orm
+from sqlalchemy import engine, event, exc, orm
 from sqlalchemy.orm.exc import UnmappedClassError
 
 
@@ -49,10 +50,35 @@ class SQLAlchemyDB:
 
     def __init__(self, db_connection, base_model, session_options=None, **kwargs):
         self.engine = engine.create_engine(db_connection, **kwargs)
+        self._guard_connections_across_forks()
         self.Query = orm.Query
         self.session_options = session_options
         self.Model = self.extend_base_model(base_model)
         self._session = None
+
+    def _guard_connections_across_forks(self):
+        """Discard pooled sockets inherited from another process."""
+
+        @event.listens_for(self.engine, "connect")
+        def _record_connection_pid(dbapi_connection, connection_record):
+            del dbapi_connection
+            connection_record.info["pid"] = os.getpid()
+
+        @event.listens_for(self.engine, "checkout")
+        def _reject_inherited_connection(
+            dbapi_connection, connection_record, connection_proxy
+        ):
+            pid = os.getpid()
+            if connection_record.info.get("pid") == pid:
+                return
+            # Detach without closing the inherited file descriptor: another
+            # process may still legitimately own its copy of this socket.
+            connection_record.dbapi_connection = None
+            connection_proxy.dbapi_connection = None
+            raise exc.DisconnectionError(
+                "database connection belongs to process "
+                f"{connection_record.info.get('pid')}; checked out in {pid}"
+            )
 
     def extend_base_model(self, base):
         if not getattr(base, 'query_class', None):
