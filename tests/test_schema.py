@@ -3,6 +3,7 @@ from unittest.mock import patch
 import sqlalchemy
 
 from opentaxii.cli.database import database_upgrade
+from opentaxii.persistence.sqldb import taxii2models
 from opentaxii.schema import (
     SCHEMA_VERSION_TABLE,
     SchemaOutOfDateError,
@@ -77,6 +78,33 @@ def test_database_upgrade_uses_configured_sql_backend(tmp_path, capsys):
         assert database_upgrade([]) == 0
 
     output = capsys.readouterr().out
-    assert "taxii2: version 1/1 (upgraded)" in output
+    assert "taxii2: version 2/2 (upgraded)" in output
     engine = sqlalchemy.create_engine(f"sqlite:///{db_path}")
     assert sqlalchemy.inspect(engine).has_table(SCHEMA_VERSION_TABLE)
+
+
+def test_taxii2_upgrade_adds_collection_pagination_index():
+    engine = sqlalchemy.create_engine("sqlite://")
+    taxii2models.Base.metadata.create_all(engine)
+    index_name = "ix_opentaxii_stixobject_col_date_added_id"
+    index = next(
+        item
+        for item in taxii2models.STIXObject.__table__.indexes
+        if item.name == index_name
+    )
+    index.drop(bind=engine)
+
+    assert index_name not in {
+        item["name"]
+        for item in sqlalchemy.inspect(engine).get_indexes(
+            taxii2models.STIXObject.__tablename__
+        )
+    }
+
+    assert upgrade_schema(engine, "taxii2") == 2
+    assert index_name in {
+        item["name"]
+        for item in sqlalchemy.inspect(engine).get_indexes(
+            taxii2models.STIXObject.__tablename__
+        )
+    }

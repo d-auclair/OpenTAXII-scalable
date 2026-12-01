@@ -35,3 +35,19 @@ def create_taxii2_async_queue(connection):
         connection.execute(
             capacity.insert().values(id=1, queued_bytes=0, failed_bytes=0)
         )
+
+
+@register_migration("taxii2", 2, "STIX collection pagination index")
+def create_taxii2_collection_pagination_index(connection):
+    """Add the compound index required by collection object pagination."""
+
+    table = taxii2models.STIXObject.__table__
+    # A migration-only invocation against an entirely empty database applies
+    # before create_all() establishes the legacy/base tables. In that case the
+    # model creates this index together with the table at application startup.
+    if not sqlalchemy.inspect(connection).has_table(table.name):
+        return
+
+    index_name = "ix_opentaxii_stixobject_col_date_added_id"
+    index = next(item for item in table.indexes if item.name == index_name)
+    index.create(bind=connection, checkfirst=True)
