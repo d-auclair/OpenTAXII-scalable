@@ -47,6 +47,7 @@ DEFAULT_DELETE_BATCH_SIZE = 400
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
     "workers": 2,
+    "max_tasks_per_worker": 25,
     "depth": 16,
     "max_queued_bytes": 10 * 1024 * 1024 * 1024,
     "lease_seconds": 900,
@@ -646,21 +647,21 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         table = taxii2models.STIXObject.__table__
         dialect = self.db.engine.dialect.name
         if dialect == "postgresql":
-            statement = pg_insert(table).values(rows).on_conflict_do_nothing(
+            statement = pg_insert(table).on_conflict_do_nothing(
                 index_elements=["id", "collection_id", "version"]
             )
-            self.db.session.execute(statement)
+            self.db.session.execute(statement, rows)
             return
         if dialect == "sqlite":
-            statement = sqlite_insert(table).values(rows).on_conflict_do_nothing(
+            statement = sqlite_insert(table).on_conflict_do_nothing(
                 index_elements=["id", "collection_id", "version"]
             )
-            self.db.session.execute(statement)
+            self.db.session.execute(statement, rows)
             return
         if dialect in ("mysql", "mariadb"):
-            statement = mysql_insert(table).values(rows)
+            statement = mysql_insert(table)
             statement = statement.on_duplicate_key_update(id=statement.inserted.id)
-            self.db.session.execute(statement)
+            self.db.session.execute(statement, rows)
             return
 
         # Portable fallback. The write lock prevents another application worker
@@ -1743,33 +1744,37 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self._run_with_retry(_renew)
 
     def _async_upsert_rows(self, collection_id, objects, request_timestamp):
+        """Build rows for one database batch, not the complete envelope."""
+
         exclude = ("id", "type", "spec_version")
-        rows = []
-        for obj in objects:
-            rows.append(
-                {
-                    "id": obj["id"],
-                    "collection_id": collection_id,
-                    "type": obj["id"].split("--")[0],
-                    "spec_version": obj["spec_version"],
-                    "date_added": request_timestamp,
-                    "version": get_object_version(obj),
-                    "serialized_data": {
-                        key: value for key, value in obj.items() if key not in exclude
-                    },
-                }
-            )
-        rows.sort(key=lambda row: (row["id"], row["version"]))
-        return rows
+        return [
+            {
+                "id": obj["id"],
+                "collection_id": collection_id,
+                "type": obj["id"].split("--")[0],
+                "spec_version": obj["spec_version"],
+                "date_added": request_timestamp,
+                "version": get_object_version(obj),
+                "serialized_data": {
+                    key: value for key, value in obj.items() if key not in exclude
+                },
+            }
+            for obj in objects
+        ]
 
     def _process_async_upsert(self, claimed, data):
-        rows = self._async_upsert_rows(
-            claimed["collection_id"], data["objects"], claimed["request_timestamp"]
-        )
+        objects = data["objects"]
+        # Checkpoints must address a deterministic order after a retry. Sorting
+        # the parsed list in place avoids a second envelope-sized row list.
+        objects.sort(key=lambda obj: (obj["id"], get_object_version(obj)))
         for start in range(
-            claimed["checkpoint"], len(rows), self.upsert_batch_size
+            claimed["checkpoint"], len(objects), self.upsert_batch_size
         ):
-            batch = rows[start : start + self.upsert_batch_size]
+            batch = self._async_upsert_rows(
+                claimed["collection_id"],
+                objects[start : start + self.upsert_batch_size],
+                claimed["request_timestamp"],
+            )
             end = start + len(batch)
 
             def _write_batch():
@@ -1926,7 +1931,10 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         limit = self.async_queue["max_failure_bytes"]
         while capacity.failed_bytes + required_bytes > limit:
             archived = (
-                self.db.session.query(taxii2models.AsyncQueueFailure)
+                self.db.session.query(
+                    taxii2models.AsyncQueueFailure.id,
+                    taxii2models.AsyncQueueFailure.payload_size,
+                )
                 .filter(taxii2models.AsyncQueueFailure.payload.isnot(None))
                 .order_by(taxii2models.AsyncQueueFailure.failed_at)
                 .with_for_update()
@@ -1937,8 +1945,15 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             capacity.failed_bytes = max(
                 0, capacity.failed_bytes - archived.payload_size
             )
-            archived.payload = None
-            archived.payload_size = 0
+            self.db.session.query(taxii2models.AsyncQueueFailure).filter(
+                taxii2models.AsyncQueueFailure.id == archived.id
+            ).update(
+                {
+                    taxii2models.AsyncQueueFailure.payload: None,
+                    taxii2models.AsyncQueueFailure.payload_size: 0,
+                },
+                synchronize_session=False,
+            )
 
     def _fail_async_task(self, claimed, error):
         def _fail():
@@ -2018,17 +2033,19 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         if claimed is None:
             return False
         heartbeat_stop = threading.Event()
+        task_id = claimed["id"]
+        lease_token = claimed["token"]
 
         def _heartbeat():
             while not heartbeat_stop.wait(self.async_queue["renewal_seconds"]):
                 try:
-                    self.renew_async_task(claimed["id"], claimed["token"])
+                    self.renew_async_task(task_id, lease_token)
                 except AsyncQueueLeaseLost:
                     return
                 except Exception:
                     log.exception(
                         "taxii2.async_queue.heartbeat_failed",
-                        task_id=str(claimed["id"]),
+                        task_id=str(task_id),
                     )
 
         heartbeat = threading.Thread(
@@ -2038,10 +2055,16 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
         heartbeat.start()
         try:
-            if claimed["payload"] is None:
+            payload = claimed.pop("payload", None)
+            if payload is None:
                 raise ValueError("async queue payload is missing")
-            data = json.loads(claimed["payload"].decode("utf-8"))
-            self.renew_async_task(claimed["id"], claimed["token"])
+            try:
+                # json.loads accepts UTF-8 bytes. Avoid retaining a second
+                # envelope-sized decoded string alongside the parsed objects.
+                data = json.loads(payload)
+            finally:
+                del payload
+            self.renew_async_task(task_id, lease_token)
             if claimed["operation"] == "upsert":
                 self._process_async_upsert(claimed, data)
             elif claimed["operation"] == "delete":
@@ -2050,6 +2073,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 raise ValueError(
                     f"unsupported async operation {claimed['operation']!r}"
                 )
+            del data
             self._complete_async_task(claimed)
         except AsyncQueueLeaseLost:
             log.warning("taxii2.async_queue.lease_lost", task_id=str(claimed["id"]))
@@ -2125,19 +2149,32 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             failure_cutoff = now - datetime.timedelta(
                 hours=self.async_queue["failure_retention_hours"]
             )
-            failures = (
+            failure_filter = (
+                taxii2models.AsyncQueueFailure.failed_at < failure_cutoff,
+                taxii2models.AsyncQueueFailure.payload.isnot(None),
+            )
+            purged_bytes = int(
+                self.db.session.query(
+                    func.coalesce(
+                        func.sum(taxii2models.AsyncQueueFailure.payload_size), 0
+                    )
+                )
+                .filter(*failure_filter)
+                .scalar()
+            )
+            failure_count = (
                 self.db.session.query(taxii2models.AsyncQueueFailure)
                 .filter(
-                    taxii2models.AsyncQueueFailure.failed_at < failure_cutoff,
-                    taxii2models.AsyncQueueFailure.payload.isnot(None),
+                    *failure_filter,
                 )
-                .with_for_update()
-                .all()
+                .update(
+                    {
+                        taxii2models.AsyncQueueFailure.payload: None,
+                        taxii2models.AsyncQueueFailure.payload_size: 0,
+                    },
+                    synchronize_session=False,
+                )
             )
-            purged_bytes = sum(row.payload_size for row in failures)
-            for row in failures:
-                row.payload = None
-                row.payload_size = 0
             capacity.failed_bytes = max(0, capacity.failed_bytes - purged_bytes)
 
             active_states = ("queued", "retry", "processing")
@@ -2198,16 +2235,22 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             status_cutoff = now - datetime.timedelta(
                 hours=self.async_queue["status_retention_hours"]
             )
-            jobs = (
-                self.db.session.query(taxii2models.Job)
-                .filter(
-                    taxii2models.Job.status == "complete",
-                    taxii2models.Job.completed_timestamp < status_cutoff,
-                )
-                .all()
-            )
-            job_ids = [job.id for job in jobs]
-            if job_ids:
+            jobs_deleted = 0
+            while True:
+                # Keep client memory and IN-clause sizes bounded. Bulk deletes
+                # also avoid ORM relationship loading for large sync jobs.
+                job_ids = [
+                    job_id
+                    for (job_id,) in self.db.session.query(taxii2models.Job.id)
+                    .filter(
+                        taxii2models.Job.status == "complete",
+                        taxii2models.Job.completed_timestamp < status_cutoff,
+                    )
+                    .limit(500)
+                    .all()
+                ]
+                if not job_ids:
+                    break
                 task_ids = [
                     task_id
                     for (task_id,) in self.db.session.query(
@@ -2223,11 +2266,15 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 self.db.session.query(taxii2models.AsyncQueueTask).filter(
                     taxii2models.AsyncQueueTask.job_id.in_(job_ids)
                 ).delete(synchronize_session=False)
-            for job in jobs:
-                self.db.session.delete(job)
+                self.db.session.query(taxii2models.JobDetail).filter(
+                    taxii2models.JobDetail.job_id.in_(job_ids)
+                ).delete(synchronize_session=False)
+                jobs_deleted += self.db.session.query(taxii2models.Job).filter(
+                    taxii2models.Job.id.in_(job_ids)
+                ).delete(synchronize_session=False)
             return {
-                "jobs": len(jobs),
-                "failure_payloads": len(failures),
+                "jobs": jobs_deleted,
+                "failure_payloads": failure_count,
                 "reconciled": reconciled,
             }
 

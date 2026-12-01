@@ -79,6 +79,7 @@ database processing, enable the queue in the TAXII 2 configuration::
       async_queue:
         enabled: true
         workers: 2
+        max_tasks_per_worker: 25
         depth: 16
         max_queued_bytes: 10737418240
         lease_seconds: 900
@@ -93,6 +94,8 @@ dedicated worker pool::
     (venv) $ opentaxii-async-queue
 
 ``opentaxii-async-queue --workers 4`` overrides the configured process count.
+``--max-tasks-per-worker`` overrides how often children are cleanly recycled
+to return allocator high-water memory to the operating system.
 The pool drains work immediately and waits only when no eligible task remains.
 PostgreSQL uses ``SKIP LOCKED`` and ``LISTEN/NOTIFY``; other SQLAlchemy
 backends use the portable locking and polling path. Do not start a worker pool

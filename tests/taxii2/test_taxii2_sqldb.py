@@ -1020,6 +1020,37 @@ def test_async_queue_upsert_is_durable_and_updates_status(
     assert capacity.queued_bytes == 0
 
 
+def test_async_queue_builds_only_the_current_upsert_batch(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    objects = [
+        {
+            "type": "indicator",
+            "spec_version": "2.1",
+            "id": f"indicator--eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee{index}",
+            "pattern": f"[ipv4-addr:value = '203.0.113.{index}']",
+            "pattern_type": "stix",
+            "created": "2024-01-01T00:00:00.000Z",
+            "modified": "2024-01-01T00:00:00.000Z",
+        }
+        for index in range(3)
+    ]
+    taxii2_sqldb_api.upsert_batch_size = 2
+    taxii2_sqldb_api.configure_async_queue({"enabled": True})
+    taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, objects
+    )
+
+    with patch.object(
+        taxii2_sqldb_api,
+        "_insert_stix_rows",
+        wraps=taxii2_sqldb_api._insert_stix_rows,
+    ) as insert_rows:
+        assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+
+    assert [len(call.args[0]) for call in insert_rows.call_args_list] == [2, 1]
+
+
 def test_async_queue_preserves_collection_fifo_for_upsert_then_delete(
     taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
 ):
@@ -1089,6 +1120,40 @@ def test_async_queue_terminal_failure_releases_collection_and_archives_payload(
         API_ROOTS[0].id, COLLECTIONS[5].id, [valid]
     )
     assert next_job.status == "pending"
+
+
+def test_async_queue_cleanup_purges_expired_failure_payloads(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.configure_async_queue({"enabled": True})
+    invalid = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--ffffffff-ffff-4fff-8fff-ffffffffffff",
+        "modified": "not-a-timestamp",
+    }
+    taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [invalid]
+    )
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+
+    expired_at = datetime.datetime.now(
+        datetime.timezone.utc
+    ) - datetime.timedelta(days=8)
+    taxii2_sqldb_api.db.session.query(AsyncQueueFailure).update(
+        {AsyncQueueFailure.failed_at: expired_at},
+        synchronize_session=False,
+    )
+    taxii2_sqldb_api.db.session.commit()
+
+    result = taxii2_sqldb_api.async_queue_cleanup()
+
+    failure = taxii2_sqldb_api.db.session.query(AsyncQueueFailure).one()
+    capacity = taxii2_sqldb_api.db.session.query(AsyncQueueCapacity).get(1)
+    assert result["failure_payloads"] == 1
+    assert failure.payload is None
+    assert failure.payload_size == 0
+    assert capacity.failed_bytes == 0
 
 
 def test_add_objects_only_keep_latest_version(taxii2_sqldb_api: Taxii2SQLDatabaseAPI):

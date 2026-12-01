@@ -101,6 +101,7 @@ DEFAULT_TAXII2_VALUES = {
     "async_queue": {
         "enabled": False,
         "workers": 2,
+        "max_tasks_per_worker": 25,
         "depth": 16,
         "max_queued_bytes": 10737418240,
         "lease_seconds": 900,

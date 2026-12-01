@@ -56,6 +56,7 @@ taxii2:
   async_queue:
     enabled: false
     workers: 2
+    max_tasks_per_worker: 25
     depth: 16
     max_queued_bytes: 10737418240
     lease_seconds: 900
@@ -70,7 +71,9 @@ taxii2:
 `workers` is the concurrency of a dedicated queue-worker service. It must not
 create worker threads inside every Gunicorn process. Running multiple worker
 services is safe; their total process count is the effective deployment-wide
-concurrency.
+concurrency. Each child exits cleanly after `max_tasks_per_worker` task
+attempts and the supervisor replaces it. This returns allocator high-water
+memory to the operating system without interrupting an in-progress task.
 
 ## Synchronous Mode
 
@@ -218,7 +221,9 @@ expires.
 
 ## Processing and Checkpoints
 
-Workers process the stored envelope in configured database batches. Each batch
+Workers parse one stored envelope at a time and construct database rows only
+for the current configured batch. Raw payload bytes are released immediately
+after parsing. Each batch
 transaction contains:
 
 1. Lease-token verification and locking.
@@ -295,7 +300,9 @@ Workers run through a dedicated command and process pool, separate from
 Gunicorn. The same application image can be used for the web and worker
 services, but enabling asynchronous mode requires at least one worker service.
 
-The worker pool defaults to two processes and is configurable. Operators must
+The worker pool defaults to two processes and is configurable. Child processes
+are recycled after 25 task attempts by default; deployments may override this
+with `max_tasks_per_worker` or the worker CLI option. Operators must
 size database connection pools for web traffic and worker concurrency. Adding
 CPU cores helps only until PostgreSQL I/O, locks, or connection capacity become
 the bottleneck.
