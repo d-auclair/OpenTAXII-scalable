@@ -86,6 +86,8 @@ database processing, enable the queue in the TAXII 2 configuration::
         renewal_seconds: 180
         poll_interval_seconds: 15
         retry_after_seconds: 60
+        max_attempts: 3
+        max_retry_delay_seconds: 300
 
 Run the migration before enabling the web or worker services, then start one
 dedicated worker pool::
@@ -100,6 +102,19 @@ The pool drains work immediately and waits only when no eligible task remains.
 PostgreSQL uses ``SKIP LOCKED`` and ``LISTEN/NOTIFY``; other SQLAlchemy
 backends use the portable locking and polling path. Do not start a worker pool
 inside each Gunicorn process.
+
+Asynchronous upserts are admitted as opaque, non-empty request bodies. JSON
+decoding and STIX object validation run in the queue worker; the initial
+pending status therefore reports zero counts until processing begins. Workers
+clean up to three expired records after each task and before an idle wait, with
+a bounded timed pass as a fallback.
+
+Retryable processing errors use exponential backoff. After ``max_attempts``
+processing attempts (three by default), the task is archived as a terminal
+failure and its TAXII status completes with the remaining objects reported as
+failures. Expired worker leases consume the same attempt budget. Failure
+archive rows, including any retained payload, are deleted after
+``failure_retention_hours`` (seven days by default).
 
 When a collection reaches ``depth``, only writes to that collection receive
 HTTP 429. ``max_queued_bytes`` is a deployment-wide logical safeguard. Both

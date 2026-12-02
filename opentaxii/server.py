@@ -30,6 +30,7 @@ from opentaxii.persistence.exceptions import (
     NoWritePermission,
 )
 from opentaxii.taxii2.entities import Job as Taxii2Job
+from opentaxii.taxii2.exceptions import ValidationError as Taxii2ValidationError
 from opentaxii.taxii2.utils import taxii2_datetimeformat
 from opentaxii.taxii2.validation import (
     validate_delete_envelope,
@@ -780,12 +781,23 @@ class TAXII2Server(BaseTAXIIServer):
 
     def objects_post_handler(self, api_root_id: uuid.UUID, collection_id_or_alias: str):
         try:
-            payload_bytes = request.get_data(cache=True)
-            parsed_data = request.get_json()
-            validate_envelope(
-                parsed_data,
-                allow_custom=self.config.get("allow_custom_properties", True),
-            )
+            async_enabled = getattr(
+                self.persistence.api, "async_queue", {}
+            ).get("enabled", False)
+            payload_bytes = request.get_data(cache=not async_enabled)
+            if async_enabled:
+                if not payload_bytes:
+                    raise Taxii2ValidationError("No data")
+                # The durable worker parses and validates the opaque envelope.
+                # Avoid constructing an envelope-sized object graph in the
+                # latency-sensitive HTTP process.
+                parsed_data = None
+            else:
+                parsed_data = request.get_json()
+                validate_envelope(
+                    parsed_data,
+                    allow_custom=self.config.get("allow_custom_properties", True),
+                )
         except Exception as error:
             log.exception(
                 "taxii2.objects.post.validation_failed",

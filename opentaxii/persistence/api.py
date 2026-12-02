@@ -357,7 +357,11 @@ class OpenTAXII2PersistenceAPI:
         raise NotImplementedError
 
     def add_objects(
-        self, api_root_id: uuid.UUID, collection_id: uuid.UUID, objects: List[Dict]
+        self,
+        api_root_id: uuid.UUID,
+        collection_id: uuid.UUID,
+        objects: Optional[List[Dict]],
+        payload_bytes: Optional[bytes] = None,
     ) -> Job:
         raise NotImplementedError
 

@@ -108,6 +108,7 @@ DEFAULT_TAXII2_VALUES = {
         "renewal_seconds": 180,
         "poll_interval_seconds": 15,
         "retry_after_seconds": 60,
+        "max_attempts": 3,
         "max_retry_delay_seconds": 300,
         "status_retention_hours": 24,
         "failure_retention_hours": 168,

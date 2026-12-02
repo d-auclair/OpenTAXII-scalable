@@ -514,7 +514,7 @@ class Taxii2PersistenceManager:
         self,
         api_root_id: uuid.UUID,
         collection_id_or_alias: str,
-        data: Dict,
+        data: Optional[Dict],
         payload_bytes: Optional[bytes] = None,
     ) -> Job:
         collection = self.get_collection(
@@ -525,7 +525,7 @@ class Taxii2PersistenceManager:
         kwargs = dict(
             api_root_id=api_root_id,
             collection_id=collection.id,
-            objects=data["objects"],
+            objects=data["objects"] if data is not None else None,
         )
         if payload_bytes is not None and getattr(
             self.api, "async_queue", {}

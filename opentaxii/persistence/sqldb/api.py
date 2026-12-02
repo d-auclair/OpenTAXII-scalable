@@ -25,6 +25,7 @@ from opentaxii.persistence.async_queue import AsyncQueueFull, AsyncQueueLeaseLos
 from opentaxii.persistence.sqldb import taxii2models
 from opentaxii.taxii2 import entities
 from opentaxii.taxii2.utils import get_object_version
+from opentaxii.taxii2.validation import validate_envelope
 
 from . import converters as conv
 from .models import (
@@ -54,6 +55,7 @@ DEFAULT_ASYNC_QUEUE = {
     "renewal_seconds": 180,
     "poll_interval_seconds": 15,
     "retry_after_seconds": 60,
+    "max_attempts": 3,
     "max_retry_delay_seconds": 300,
     "status_retention_hours": 24,
     "failure_retention_hours": 168,
@@ -557,6 +559,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self.upsert_batch_size = max(1, int(upsert_batch_size))
         self.delete_batch_size = max(1, int(delete_batch_size))
         self.only_keep_latest_version = bool(only_keep_latest_version)
+        self.async_allow_custom_properties = True
         self.configure_async_queue(async_queue or {})
         if verify_indexes:
             self._verify_required_indexes(require_indexes=bool(require_indexes))
@@ -1247,15 +1250,19 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         collection_id: uuid.UUID,
         operation: str,
         record_count: int,
-        payload_data: Dict,
+        payload_data: Optional[Dict],
         payload_bytes: Optional[bytes] = None,
         logical_payload_size: Optional[int] = None,
     ) -> entities.Job:
         """Atomically admit one durable mutation and return its TAXII status."""
 
-        payload = payload_bytes or json.dumps(
-            payload_data, separators=(",", ":"), ensure_ascii=False
-        ).encode("utf-8")
+        payload = payload_bytes
+        if payload is None:
+            if payload_data is None:
+                raise ValueError("an async queue payload is required")
+            payload = json.dumps(
+                payload_data, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
         payload_size = max(len(payload), logical_payload_size or 0)
         job_id = uuid.uuid4()
         task_id = uuid.uuid4()
@@ -1385,7 +1392,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self,
         api_root_id: uuid.UUID,
         collection_id: uuid.UUID,
-        objects: List[Dict],
+        objects: Optional[List[Dict]],
         payload_bytes: Optional[bytes] = None,
     ) -> entities.Job:
         if self.async_queue["enabled"]:
@@ -1393,10 +1400,12 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 api_root_id,
                 collection_id,
                 "upsert",
-                len(objects),
-                {"objects": objects},
+                len(objects) if objects is not None else 0,
+                {"objects": objects} if objects is not None else None,
                 payload_bytes=payload_bytes,
             )
+        if objects is None:
+            raise ValueError("objects are required for synchronous writes")
         request_timestamp = datetime.datetime.now(datetime.timezone.utc)
         job_id = uuid.uuid4()
         job_row = {
@@ -1683,20 +1692,29 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 return None
 
             token = uuid.uuid4()
+            attempt_limit_reached = (
+                row.attempt_count >= self.async_queue["max_attempts"]
+            )
             row.state = "processing"
             row.lease_owner = owner
             row.lease_token = token
             row.lease_until = now + datetime.timedelta(
                 seconds=self.async_queue["lease_seconds"]
             )
-            row.attempt_count += 1
+            # An expired lease needs to be claimed and fenced before it can be
+            # failed safely. Do not count that terminal recovery claim as a
+            # fourth processing attempt.
+            if not attempt_limit_reached:
+                row.attempt_count += 1
             if row.started_at is None:
                 row.started_at = now
-            payload = (
-                self.db.session.query(taxii2models.AsyncQueuePayload.payload)
-                .filter(taxii2models.AsyncQueuePayload.task_id == row.id)
-                .scalar()
-            )
+            payload = None
+            if not attempt_limit_reached:
+                payload = (
+                    self.db.session.query(taxii2models.AsyncQueuePayload.payload)
+                    .filter(taxii2models.AsyncQueuePayload.task_id == row.id)
+                    .scalar()
+                )
             job = self.db.session.query(taxii2models.Job).get(row.job_id)
             return {
                 "id": row.id,
@@ -1707,6 +1725,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 "affected_count": row.affected_count,
                 "record_count": row.record_count,
                 "attempt_count": row.attempt_count,
+                "attempt_limit_reached": attempt_limit_reached,
                 "token": token,
                 "payload": payload,
                 "request_timestamp": job.request_timestamp,
@@ -1748,6 +1767,27 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             )
 
         self._run_with_retry(_renew)
+
+    def _set_async_record_count(self, claimed, record_count):
+        """Publish the object count after a worker parses an opaque envelope."""
+
+        def _set_count():
+            task = self._owned_task(claimed["id"], claimed["token"])
+            task.record_count = record_count
+            self.db.session.query(taxii2models.Job).filter(
+                taxii2models.Job.id == task.job_id
+            ).update(
+                {
+                    taxii2models.Job.total_count: record_count,
+                    taxii2models.Job.pending_count: max(
+                        0, record_count - task.checkpoint
+                    ),
+                },
+                synchronize_session=False,
+            )
+
+        self._run_with_retry(_set_count)
+        claimed["record_count"] = record_count
 
     def _async_upsert_rows(self, collection_id, objects, request_timestamp):
         """Build rows for one database batch, not the complete envelope."""
@@ -1911,6 +1951,20 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
 
     def _retry_async_task(self, claimed, error):
+        if claimed["attempt_count"] >= self.async_queue["max_attempts"]:
+            terminal_error = RuntimeError(
+                "maximum async queue processing attempts "
+                f"({self.async_queue['max_attempts']}) exhausted: {error}"
+            )
+            log.error(
+                "taxii2.async_queue.retry_exhausted",
+                task_id=str(claimed["id"]),
+                attempt=claimed["attempt_count"],
+                error=str(error),
+            )
+            self._fail_async_task(claimed, terminal_error)
+            return
+
         def _retry():
             task = self._owned_task(claimed["id"], claimed["token"])
             now = self._database_now()
@@ -2009,13 +2063,21 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             task.lease_owner = None
             task.lease_token = None
             task.lease_until = None
+            # A syntactically invalid opaque envelope has no knowable object
+            # count. Still publish one failure so a completed status cannot be
+            # mistaken for a successful empty request.
             remaining = max(0, task.record_count - task.checkpoint)
+            if task.record_count == 0 and task.checkpoint == 0:
+                remaining = 1
             self.db.session.query(taxii2models.Job).filter(
                 taxii2models.Job.id == task.job_id
             ).update(
                 {
                     taxii2models.Job.status: "complete",
                     taxii2models.Job.completed_timestamp: now,
+                    taxii2models.Job.total_count: max(
+                        task.record_count, task.checkpoint + remaining
+                    ),
                     taxii2models.Job.success_count: task.checkpoint,
                     taxii2models.Job.failure_count: remaining,
                     taxii2models.Job.pending_count: 0,
@@ -2038,6 +2100,19 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         claimed = self.claim_async_task(owner)
         if claimed is None:
             return False
+        if claimed.pop("attempt_limit_reached", False):
+            error = RuntimeError(
+                "maximum async queue processing attempts "
+                f"({self.async_queue['max_attempts']}) exhausted after lease recovery"
+            )
+            log.error(
+                "taxii2.async_queue.retry_exhausted",
+                task_id=str(claimed["id"]),
+                attempt=claimed["attempt_count"],
+                error=str(error),
+            )
+            self._fail_async_task(claimed, error)
+            return True
         heartbeat_stop = threading.Event()
         task_id = claimed["id"]
         lease_token = claimed["token"]
@@ -2072,6 +2147,13 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 del payload
             self.renew_async_task(task_id, lease_token)
             if claimed["operation"] == "upsert":
+                objects = data.get("objects") if isinstance(data, dict) else None
+                if isinstance(objects, list):
+                    self._set_async_record_count(claimed, len(objects))
+                validate_envelope(
+                    data,
+                    allow_custom=self.async_allow_custom_properties,
+                )
                 self._process_async_upsert(claimed, data)
             elif claimed["operation"] == "delete":
                 self._process_async_delete(claimed, data)
@@ -2141,10 +2223,14 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             if connection is not None:
                 connection.close()
 
-    def async_queue_cleanup(self) -> Dict[str, int]:
-        """Expire compact status rows and retained terminal-failure payloads."""
+    def async_queue_cleanup(
+        self, limit: int = 3, reconcile: bool = False
+    ) -> Dict[str, int]:
+        """Perform one bounded cleanup slice without a long admission lock."""
 
-        def _cleanup():
+        limit = max(1, int(limit))
+
+        def _cleanup_failures():
             now = self._database_now()
             capacity = (
                 self.db.session.query(taxii2models.AsyncQueueCapacity)
@@ -2152,37 +2238,80 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 .with_for_update()
                 .one()
             )
-            failure_cutoff = now - datetime.timedelta(
+            cutoff = now - datetime.timedelta(
                 hours=self.async_queue["failure_retention_hours"]
             )
-            failure_filter = (
-                taxii2models.AsyncQueueFailure.failed_at < failure_cutoff,
-                taxii2models.AsyncQueueFailure.payload.isnot(None),
-            )
-            purged_bytes = int(
+            expired = (
                 self.db.session.query(
-                    func.coalesce(
-                        func.sum(taxii2models.AsyncQueueFailure.payload_size), 0
-                    )
+                    taxii2models.AsyncQueueFailure.id,
+                    taxii2models.AsyncQueueFailure.payload_size,
                 )
-                .filter(*failure_filter)
-                .scalar()
+                .filter(taxii2models.AsyncQueueFailure.failed_at < cutoff)
+                .order_by(taxii2models.AsyncQueueFailure.failed_at)
+                .limit(limit)
+                .with_for_update()
+                .all()
             )
-            failure_count = (
-                self.db.session.query(taxii2models.AsyncQueueFailure)
-                .filter(
-                    *failure_filter,
-                )
-                .update(
-                    {
-                        taxii2models.AsyncQueueFailure.payload: None,
-                        taxii2models.AsyncQueueFailure.payload_size: 0,
-                    },
-                    synchronize_session=False,
-                )
-            )
+            if not expired:
+                return 0
+            failure_ids = [failure_id for failure_id, _ in expired]
+            purged_bytes = sum(int(size) for _, size in expired)
+            deleted = self.db.session.query(taxii2models.AsyncQueueFailure).filter(
+                taxii2models.AsyncQueueFailure.id.in_(failure_ids)
+            ).delete(synchronize_session=False)
             capacity.failed_bytes = max(0, capacity.failed_bytes - purged_bytes)
+            return deleted
 
+        def _cleanup_jobs(cleanup_limit):
+            cutoff = self._database_now() - datetime.timedelta(
+                hours=self.async_queue["status_retention_hours"]
+            )
+            job_ids = [
+                job_id
+                for (job_id,) in self.db.session.query(taxii2models.Job.id)
+                .join(
+                    taxii2models.AsyncQueueTask,
+                    taxii2models.AsyncQueueTask.job_id == taxii2models.Job.id,
+                )
+                .filter(
+                    taxii2models.Job.status == "complete",
+                    taxii2models.Job.completed_timestamp < cutoff,
+                )
+                .order_by(taxii2models.Job.completed_timestamp)
+                .limit(cleanup_limit)
+                .all()
+            ]
+            if not job_ids:
+                return 0
+            task_ids = [
+                task_id
+                for (task_id,) in self.db.session.query(
+                    taxii2models.AsyncQueueTask.id
+                )
+                .filter(taxii2models.AsyncQueueTask.job_id.in_(job_ids))
+                .all()
+            ]
+            if task_ids:
+                self.db.session.query(taxii2models.AsyncQueuePayload).filter(
+                    taxii2models.AsyncQueuePayload.task_id.in_(task_ids)
+                ).delete(synchronize_session=False)
+            self.db.session.query(taxii2models.AsyncQueueTask).filter(
+                taxii2models.AsyncQueueTask.job_id.in_(job_ids)
+            ).delete(synchronize_session=False)
+            self.db.session.query(taxii2models.JobDetail).filter(
+                taxii2models.JobDetail.job_id.in_(job_ids)
+            ).delete(synchronize_session=False)
+            return self.db.session.query(taxii2models.Job).filter(
+                taxii2models.Job.id.in_(job_ids)
+            ).delete(synchronize_session=False)
+
+        def _reconcile():
+            capacity = (
+                self.db.session.query(taxii2models.AsyncQueueCapacity)
+                .filter(taxii2models.AsyncQueueCapacity.id == 1)
+                .with_for_update()
+                .one()
+            )
             active_states = ("queued", "retry", "processing")
             active = (
                 self.db.session.query(
@@ -2237,54 +2366,21 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     )
                     queue_collection.outstanding_tasks = expected
                     reconciled += 1
+            return reconciled
 
-            status_cutoff = now - datetime.timedelta(
-                hours=self.async_queue["status_retention_hours"]
-            )
-            jobs_deleted = 0
-            while True:
-                # Keep client memory and IN-clause sizes bounded. Bulk deletes
-                # also avoid ORM relationship loading for large sync jobs.
-                job_ids = [
-                    job_id
-                    for (job_id,) in self.db.session.query(taxii2models.Job.id)
-                    .filter(
-                        taxii2models.Job.status == "complete",
-                        taxii2models.Job.completed_timestamp < status_cutoff,
-                    )
-                    .limit(500)
-                    .all()
-                ]
-                if not job_ids:
-                    break
-                task_ids = [
-                    task_id
-                    for (task_id,) in self.db.session.query(
-                        taxii2models.AsyncQueueTask.id
-                    )
-                    .filter(taxii2models.AsyncQueueTask.job_id.in_(job_ids))
-                    .all()
-                ]
-                if task_ids:
-                    self.db.session.query(taxii2models.AsyncQueuePayload).filter(
-                        taxii2models.AsyncQueuePayload.task_id.in_(task_ids)
-                    ).delete(synchronize_session=False)
-                self.db.session.query(taxii2models.AsyncQueueTask).filter(
-                    taxii2models.AsyncQueueTask.job_id.in_(job_ids)
-                ).delete(synchronize_session=False)
-                self.db.session.query(taxii2models.JobDetail).filter(
-                    taxii2models.JobDetail.job_id.in_(job_ids)
-                ).delete(synchronize_session=False)
-                jobs_deleted += self.db.session.query(taxii2models.Job).filter(
-                    taxii2models.Job.id.in_(job_ids)
-                ).delete(synchronize_session=False)
-            return {
-                "jobs": jobs_deleted,
-                "failure_payloads": failure_count,
-                "reconciled": reconciled,
-            }
-
-        return self._run_with_retry(_cleanup)
+        failure_count = self._run_with_retry(_cleanup_failures)
+        remaining = max(0, limit - failure_count)
+        jobs_deleted = (
+            self._run_with_retry(lambda: _cleanup_jobs(remaining))
+            if remaining
+            else 0
+        )
+        reconciled = self._run_with_retry(_reconcile) if reconcile else 0
+        return {
+            "jobs": jobs_deleted,
+            "failures": failure_count,
+            "reconciled": reconciled,
+        }
 
     def get_versions(
         self,

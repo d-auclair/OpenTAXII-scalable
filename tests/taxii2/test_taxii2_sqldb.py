@@ -1,4 +1,5 @@
 import datetime
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -1020,6 +1021,55 @@ def test_async_queue_upsert_is_durable_and_updates_status(
     assert capacity.queued_bytes == 0
 
 
+def test_async_queue_defers_opaque_envelope_parsing_and_validation(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    obj = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--abababab-abab-4bab-8bab-abababababab",
+        "pattern": "[ipv4-addr:value = '203.0.113.20']",
+        "pattern_type": "stix",
+        "created": "2024-01-01T00:00:00.000Z",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    payload = json.dumps({"objects": [obj]}).encode("utf-8")
+    taxii2_sqldb_api.configure_async_queue({"enabled": True})
+
+    job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id,
+        COLLECTIONS[5].id,
+        None,
+        payload_bytes=payload,
+    )
+
+    assert job.status == "pending"
+    assert job.total_count == 0
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+    stored_job = taxii2_sqldb_api.get_job_and_details(API_ROOTS[0].id, job.id)
+    assert stored_job.status == "complete"
+    assert stored_job.total_count == 1
+    assert stored_job.success_count == 1
+
+
+def test_async_queue_reports_invalid_opaque_envelope_as_failure(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.configure_async_queue({"enabled": True})
+    job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id,
+        COLLECTIONS[5].id,
+        None,
+        payload_bytes=b"not-json",
+    )
+
+    assert taxii2_sqldb_api.process_next_async_task("test-worker") is True
+    stored_job = taxii2_sqldb_api.get_job_and_details(API_ROOTS[0].id, job.id)
+    assert stored_job.status == "complete"
+    assert stored_job.total_count == 1
+    assert stored_job.failure_count == 1
+
+
 def test_async_queue_builds_only_the_current_upsert_batch(
     taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
 ):
@@ -1122,7 +1172,83 @@ def test_async_queue_terminal_failure_releases_collection_and_archives_payload(
     assert next_job.status == "pending"
 
 
-def test_async_queue_cleanup_purges_expired_failure_payloads(
+def test_async_queue_retryable_failure_exhausts_existing_attempt_count(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.configure_async_queue(
+        {"enabled": True, "max_attempts": 3, "max_retry_delay_seconds": 1}
+    )
+    obj = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--edededed-eded-4ded-8ded-edededededed",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [obj]
+    )
+
+    for expected_attempt in range(1, 4):
+        claimed = taxii2_sqldb_api.claim_async_task("test-worker")
+        assert claimed["attempt_count"] == expected_attempt
+        taxii2_sqldb_api._retry_async_task(claimed, RuntimeError("temporary"))
+        if expected_attempt < 3:
+            task = taxii2_sqldb_api.db.session.query(AsyncQueueTask).get(
+                claimed["id"]
+            )
+            assert task.state == "retry"
+            task.available_at = datetime.datetime.now(
+                datetime.timezone.utc
+            ) - datetime.timedelta(seconds=1)
+            taxii2_sqldb_api.db.session.commit()
+
+    task = taxii2_sqldb_api.db.session.query(AsyncQueueTask).get(claimed["id"])
+    failure = taxii2_sqldb_api.db.session.query(AsyncQueueFailure).one()
+    status = taxii2_sqldb_api.get_job_and_details(API_ROOTS[0].id, job.id)
+    assert task.state == "failed"
+    assert task.attempt_count == 3
+    assert failure.attempt_count == 3
+    assert "maximum async queue processing attempts (3) exhausted" in failure.error
+    assert status.status == "complete"
+    assert status.failure_count == 1
+
+
+def test_async_queue_exhausted_lease_recovery_does_not_start_extra_attempt(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    taxii2_sqldb_api.configure_async_queue({"enabled": True, "max_attempts": 1})
+    obj = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    job = taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [obj]
+    )
+    claimed = taxii2_sqldb_api.claim_async_task("crashed-worker")
+    task = taxii2_sqldb_api.db.session.query(AsyncQueueTask).get(claimed["id"])
+    task.lease_until = datetime.datetime.now(
+        datetime.timezone.utc
+    ) - datetime.timedelta(seconds=1)
+    taxii2_sqldb_api.db.session.commit()
+
+    assert taxii2_sqldb_api.process_next_async_task("recovery-worker") is True
+
+    task = taxii2_sqldb_api.db.session.query(AsyncQueueTask).get(claimed["id"])
+    failure = taxii2_sqldb_api.db.session.query(AsyncQueueFailure).one()
+    status = taxii2_sqldb_api.get_job_and_details(API_ROOTS[0].id, job.id)
+    assert task.state == "failed"
+    assert task.attempt_count == 1
+    assert failure.attempt_count == 1
+    assert "exhausted after lease recovery" in failure.error
+    assert status.status == "complete"
+    assert status.failure_count == 1
+
+
+@pytest.mark.parametrize("payload_retained", [True, False])
+def test_async_queue_cleanup_deletes_expired_failure_metadata_and_payload(
+    payload_retained,
     taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
 ):
     taxii2_sqldb_api.configure_async_queue({"enabled": True})
@@ -1144,16 +1270,75 @@ def test_async_queue_cleanup_purges_expired_failure_payloads(
         {AsyncQueueFailure.failed_at: expired_at},
         synchronize_session=False,
     )
+    if not payload_retained:
+        taxii2_sqldb_api.db.session.query(AsyncQueueFailure).update(
+            {
+                AsyncQueueFailure.payload: None,
+                AsyncQueueFailure.payload_size: 0,
+            },
+            synchronize_session=False,
+        )
+        capacity = taxii2_sqldb_api.db.session.query(AsyncQueueCapacity).get(1)
+        capacity.failed_bytes = 0
     taxii2_sqldb_api.db.session.commit()
 
     result = taxii2_sqldb_api.async_queue_cleanup()
 
-    failure = taxii2_sqldb_api.db.session.query(AsyncQueueFailure).one()
     capacity = taxii2_sqldb_api.db.session.query(AsyncQueueCapacity).get(1)
-    assert result["failure_payloads"] == 1
-    assert failure.payload is None
-    assert failure.payload_size == 0
+    assert result["failures"] == 1
+    assert taxii2_sqldb_api.db.session.query(AsyncQueueFailure).count() == 0
     assert capacity.failed_bytes == 0
+
+
+def test_async_queue_cleanup_deletes_at_most_three_records(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_collections
+):
+    completed_at = datetime.datetime.now(
+        datetime.timezone.utc
+    ) - datetime.timedelta(days=2)
+    job_ids = []
+    for sequence in range(5):
+        job = Job(
+            id=uuid4(),
+            api_root_id=API_ROOTS[0].id,
+            status="complete",
+            request_timestamp=completed_at,
+            completed_timestamp=completed_at,
+            total_count=0,
+            success_count=0,
+            failure_count=0,
+            pending_count=0,
+        )
+        job_ids.append(job.id)
+        taxii2_sqldb_api.db.session.add(job)
+        taxii2_sqldb_api.db.session.flush()
+        taxii2_sqldb_api.db.session.add(
+            AsyncQueueTask(
+                id=uuid4(),
+                job_id=job.id,
+                collection_id=COLLECTIONS[5].id,
+                sequence=sequence,
+                operation="upsert",
+                state="complete",
+                payload_size=0,
+                record_count=0,
+                checkpoint=0,
+                affected_count=0,
+                attempt_count=1,
+                queued_at=completed_at,
+                completed_at=completed_at,
+                available_at=completed_at,
+            )
+        )
+    taxii2_sqldb_api.db.session.commit()
+
+    result = taxii2_sqldb_api.async_queue_cleanup(limit=3)
+
+    remaining = taxii2_sqldb_api.db.session.query(Job).filter(
+        Job.id.in_(job_ids)
+    ).count()
+    assert result["jobs"] == 3
+    assert remaining == 2
 
 
 def test_add_objects_only_keep_latest_version(taxii2_sqldb_api: Taxii2SQLDatabaseAPI):

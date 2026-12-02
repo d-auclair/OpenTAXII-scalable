@@ -63,6 +63,8 @@ taxii2:
     renewal_seconds: 180
     poll_interval_seconds: 15
     retry_after_seconds: 60
+    max_attempts: 3
+    max_retry_delay_seconds: 300
     status_retention_hours: 24
     failure_retention_hours: 168
     max_failure_bytes: 10737418240
@@ -103,10 +105,13 @@ When asynchronous mode is enabled, all collection mutations participate in the
 same queue and FIFO ordering mechanism. This includes upserts and explicit
 deletes; a synchronous delete must not skip ahead of queued writes.
 
-After validation and durable admission, an upsert returns HTTP `202` with a
-standard pending TAXII status resource. The client can poll the existing status
-endpoint until the job becomes complete. No custom fields are added to the
-wire-format status resource.
+After durable admission, an upsert returns HTTP `202` with a standard pending
+TAXII status resource. The HTTP path treats the non-empty request body as an
+opaque payload; JSON decoding and per-object STIX validation occur in the
+worker. Counts are initially zero and are populated when the worker parses the
+envelope. The client can poll the existing status endpoint until the job
+becomes complete. No custom fields are added to the wire-format status
+resource.
 
 Queued delete endpoints also return a pending `202` in asynchronous mode.
 Synchronous mode retains the current delete response behavior.
@@ -142,14 +147,14 @@ amount of successful-write data.
 
 ## Atomic Admission
 
-The request is authenticated, resolved to a collection, and fully validated
-before admission. Admission then performs one database transaction which:
+The request is authenticated and resolved to a collection before admission.
+Admission then performs one database transaction which:
 
 1. Locks or atomically updates the collection-capacity record.
 2. Assigns the next FIFO sequence for that collection.
 3. Checks the collection depth and global logical-byte limits.
 4. Creates the pending TAXII job.
-5. Stores the opaque validated payload and task metadata.
+5. Stores the opaque payload and task metadata.
 6. Increments collection and global capacity counters.
 7. Commits before the server returns `202`.
 
@@ -243,7 +248,11 @@ when the server accepted the request.
 ## Retry and Failure Policy
 
 Transient database and infrastructure failures retry with exponential backoff
-up to a configurable maximum delay. Connection loss, serialization failures,
+up to a configurable maximum delay. A task becomes a terminal failure when its
+`max_attempts` processing attempts are exhausted. The existing `attempt_count`
+includes ordinary claims and expired-lease recovery attempts; a terminal
+recovery claim only fences and finalizes the task and does not increment the
+counter beyond the configured limit. Connection loss, serialization failures,
 deadlocks, and temporary database unavailability do not immediately turn an
 accepted job into a permanent failure.
 
@@ -263,19 +272,24 @@ Successful completion uses one transaction to:
 5. Release the collection lease.
 
 The small completed status record remains available for 24 hours, matching the
-existing job-retention behavior. Workers run cleanup opportunistically; its
-capacity lock makes concurrent maintenance passes safe.
+existing job-retention behavior. Each worker cleans at most three expired
+records after completing a task and before each idle wait. The supervisor runs
+the same bounded pass on a timer and performs periodic counter reconciliation.
+Failure-archive and job cleanup use separate short transactions so status
+deletion never holds the admission-capacity lock.
 
 Terminal failure payloads are retained for operator inspection. They must be
 removed from active collection depth so a failed task does not permanently
 block FIFO processing. They are moved to a separate failure archive. Payloads
-are retained for seven days by default and bounded by a separate 10 GiB
-logical-byte limit. The oldest archived payloads are discarded first when the
-bound is reached; compact failure metadata remains after its payload is purged.
+and metadata are retained for seven days by default, while payload bytes are
+also bounded by a separate 10 GiB logical-byte limit. The oldest archived
+payloads are discarded first when the byte bound is reached. Once the retention
+window expires, the entire failure record is deleted whether or not its payload
+is still present.
 
 Expired processing leases are recovered by normal claims. Periodic maintenance
-reconciles capacity counters, expires successful status records, and purges
-failure payloads whose retention window elapsed.
+reconciles capacity counters, expires successful status records, and deletes
+failure records whose retention window elapsed.
 
 ## Database Portability
 

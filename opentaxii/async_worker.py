@@ -16,6 +16,19 @@ from opentaxii.utils import configure_logging, initialize_api
 log = structlog.get_logger(__name__)
 
 
+def _cleanup_slice(api, owner=None, reconcile=False):
+    try:
+        result = api.async_queue_cleanup(limit=3, reconcile=reconcile)
+        if any(result.values()):
+            log.info(
+                "taxii2.async_queue.cleanup_completed",
+                owner=owner,
+                **result,
+            )
+    except Exception:
+        log.exception("taxii2.async_queue.cleanup_failed", owner=owner)
+
+
 def _load_api(config_path=None):
     config = ServerConfig(extra_configs=[config_path] if config_path else None)
     taxii2 = config.get("taxii2") or {}
@@ -29,6 +42,9 @@ def _load_api(config_path=None):
             "the configured TAXII 2 persistence backend does not support async_queue"
         )
     api.configure_async_queue(settings)
+    api.async_allow_custom_properties = bool(
+        taxii2.get("allow_custom_properties", True)
+    )
     return config, api
 
 
@@ -43,8 +59,12 @@ def _worker_main(config_path, stop_event, worker_number, max_tasks):
             processed = api.process_next_async_task(owner)
         except Exception:
             log.exception("taxii2.async_queue.worker_iteration_failed", owner=owner)
+            _cleanup_slice(api, owner=owner)
             api.wait_for_async_task(api.async_queue["poll_interval_seconds"])
             continue
+        # Keep cleanup work small and steady: one slice after every task and
+        # once before each idle wait.
+        _cleanup_slice(api, owner=owner)
         if processed:
             processed_tasks += 1
             if processed_tasks >= max_tasks:
@@ -122,12 +142,7 @@ def async_queue_worker(argv=None) -> int:
         while not stop_event.is_set():
             now = time.monotonic()
             if now >= next_cleanup:
-                try:
-                    result = api.async_queue_cleanup()
-                    if any(result.values()):
-                        log.info("taxii2.async_queue.cleanup_completed", **result)
-                except Exception:
-                    log.exception("taxii2.async_queue.cleanup_failed")
+                _cleanup_slice(api, owner="supervisor", reconcile=True)
                 next_cleanup = now + 3600
             for number, process in list(processes.items()):
                 process.join(timeout=0)
