@@ -1,11 +1,12 @@
 import datetime
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
 import pytest
 
+from opentaxii.persistence import STIXObjectStream
 from opentaxii.taxii2.utils import taxii2_datetimeformat
 from tests.taxii2.utils import (
     ADD_OBJECTS_MOCK,
@@ -1195,6 +1196,11 @@ def test_objects(
         ),
         patch.object(
             authenticated_client.application.taxii_server.servers.taxii2.persistence.api,
+            "get_objects_stream",
+            return_value=None,
+        ),
+        patch.object(
+            authenticated_client.application.taxii_server.servers.taxii2.persistence.api,
             "get_collection",
             side_effect=GET_COLLECTION_MOCK,
         ),
@@ -1261,6 +1267,58 @@ def test_objects(
         content = response.data
     if expected_content != SKIP:
         assert content == expected_content
+
+
+def test_unbounded_objects_uses_backend_owned_stream(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    close_stream = Mock()
+    streamed_objects = iter(
+        (
+            {
+                "id": obj.id,
+                "type": obj.type,
+                "spec_version": obj.spec_version,
+                **obj.serialized_data,
+            }
+            for obj in STIX_OBJECTS[:2]
+        )
+    )
+    object_stream = STIXObjectStream(
+        objects=streamed_objects,
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[1].date_added,
+        close=close_stream,
+    )
+    with (
+        patch.object(
+            taxii2_server.persistence,
+            "get_objects_stream",
+            return_value=object_stream,
+        ),
+        patch.object(taxii2_server.persistence, "get_objects") as get_objects,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+        )
+
+    assert response.is_streamed
+    assert json.loads(response.data) == {
+        "more": False,
+        "objects": [
+            {
+                "id": obj.id,
+                "type": obj.type,
+                "spec_version": obj.spec_version,
+                **obj.serialized_data,
+            }
+            for obj in STIX_OBJECTS[:2]
+        ],
+    }
+    get_objects.assert_not_called()
+    response.close()
+    close_stream.assert_called()
 
 
 def test_bulk_delete_objects(authenticated_client):
@@ -1340,6 +1398,11 @@ def test_objects_unauthenticated(
             client.application.taxii_server.servers.taxii2.persistence.api,
             "get_objects",
             side_effect=GET_OBJECTS_MOCK,
+        ),
+        patch.object(
+            client.application.taxii_server.servers.taxii2.persistence.api,
+            "get_objects_stream",
+            return_value=None,
         ),
         patch.object(
             client.application.taxii_server.servers.taxii2.persistence.api,

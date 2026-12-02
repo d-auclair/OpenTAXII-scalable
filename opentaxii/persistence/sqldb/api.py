@@ -17,10 +17,14 @@ from sqlalchemy import and_, func, literal, or_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Query, aliased, load_only
+from sqlalchemy.orm import Query, Session, aliased, load_only
 
 from opentaxii.common.sqldb import BaseSQLDatabaseAPI
-from opentaxii.persistence import OpenTAXII2PersistenceAPI, OpenTAXIIPersistenceAPI
+from opentaxii.persistence import (
+    OpenTAXII2PersistenceAPI,
+    OpenTAXIIPersistenceAPI,
+    STIXObjectStream,
+)
 from opentaxii.persistence.async_queue import AsyncQueueFull, AsyncQueueLeaseLost
 from opentaxii.persistence.sqldb import taxii2models
 from opentaxii.taxii2 import entities
@@ -45,6 +49,7 @@ log = structlog.getLogger(__name__)
 YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
+STREAM_OBJECTS_BATCH_SIZE = 10
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
     "workers": 2,
@@ -1003,8 +1008,14 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             is_public_write=collection.is_public_write,
         )
 
-    def _objects_query(self, collection_id: uuid.UUID, ordered: bool) -> Query:
-        query = self.db.session.query(taxii2models.STIXObject).filter(
+    def _objects_query(
+        self,
+        collection_id: uuid.UUID,
+        ordered: bool,
+        session: Optional[Session] = None,
+    ) -> Query:
+        session = session or self.db.session
+        query = session.query(taxii2models.STIXObject).filter(
             taxii2models.STIXObject.collection_id == collection_id,
         )
         if ordered:
@@ -1137,8 +1148,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
         ordered: bool = True,
+        session: Optional[Session] = None,
     ) -> Tuple[Query, bool]:
-        query = self._objects_query(collection_id, ordered)
+        query = self._objects_query(collection_id, ordered, session=session)
         query = self._apply_added_after(query, added_after)
         query = self._apply_next_kwargs(query, next_kwargs)
         query = self._apply_match_id(query, match_id)
@@ -1234,6 +1246,97 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             ],
             more,
             next_param,
+        )
+
+    def get_objects_stream(
+        self,
+        collection_id: uuid.UUID,
+        limit: Optional[int] = None,
+        added_after: Optional[datetime.datetime] = None,
+        next_kwargs: Optional[Dict] = None,
+        match_id: Optional[List[str]] = None,
+        match_type: Optional[List[str]] = None,
+        match_version: Optional[List[str]] = None,
+        match_spec_version: Optional[List[str]] = None,
+    ) -> Optional[STIXObjectStream]:
+        """Stream an unbounded PostgreSQL result from one repeatable snapshot."""
+
+        if limit is not None or self.db.engine.dialect.name != "postgresql":
+            return None
+
+        connection = self.db.engine.connect().execution_options(
+            isolation_level="REPEATABLE READ"
+        )
+        session = Session(bind=connection)
+        closed = False
+
+        def _close():
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            try:
+                session.close()
+            finally:
+                connection.close()
+
+        filter_kwargs = {
+            "collection_id": collection_id,
+            "added_after": added_after,
+            "next_kwargs": next_kwargs,
+            "match_id": match_id,
+            "match_type": match_type,
+            "match_version": match_version,
+            "match_spec_version": match_spec_version,
+            "session": session,
+        }
+        try:
+            # Establish one read-only repeatable snapshot before calculating
+            # headers. The row cursor below remains in this same transaction.
+            session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
+            bounds_query, _ = self._filtered_objects_query(
+                ordered=False, **filter_kwargs
+            )
+            date_added_first, date_added_last = bounds_query.with_entities(
+                func.min(taxii2models.STIXObject.date_added),
+                func.max(taxii2models.STIXObject.date_added),
+            ).one()
+            if date_added_first is None:
+                _close()
+                return STIXObjectStream(iter(()), None, None, _close)
+
+            rows, _ = self._filtered_objects_query(ordered=True, **filter_kwargs)
+            rows = rows.with_entities(
+                taxii2models.STIXObject.id,
+                taxii2models.STIXObject.type,
+                taxii2models.STIXObject.spec_version,
+                taxii2models.STIXObject.serialized_data,
+            )
+            rows = rows.execution_options(
+                stream_results=True,
+                max_row_buffer=STREAM_OBJECTS_BATCH_SIZE,
+            ).yield_per(STREAM_OBJECTS_BATCH_SIZE)
+        except Exception:
+            _close()
+            raise
+
+        def _objects():
+            try:
+                for object_id, object_type, spec_version, serialized_data in rows:
+                    yield {
+                        "id": object_id,
+                        "type": object_type,
+                        "spec_version": spec_version,
+                        **serialized_data,
+                    }
+            finally:
+                _close()
+
+        return STIXObjectStream(
+            objects=_objects(),
+            date_added_first=date_added_first,
+            date_added_last=date_added_last,
+            close=_close,
         )
 
     def _database_now(self):

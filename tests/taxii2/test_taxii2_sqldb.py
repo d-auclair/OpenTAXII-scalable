@@ -778,6 +778,36 @@ def test_get_objects(
     )
 
 
+def test_get_objects_stream(taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_objects):
+    stream = taxii2_sqldb_api.get_objects_stream(
+        collection_id=COLLECTIONS[5].id,
+        match_version=["all"],
+    )
+    if taxii2_sqldb_api.db.engine.dialect.name != "postgresql":
+        assert stream is None
+        return
+
+    expected, _, _ = GET_OBJECTS_MOCK(
+        collection_id=COLLECTIONS[5].id,
+        match_version=["all"],
+    )
+    assert stream is not None
+    try:
+        assert list(stream.objects) == [
+            {
+                "id": obj.id,
+                "type": obj.type,
+                "spec_version": obj.spec_version,
+                **obj.serialized_data,
+            }
+            for obj in expected
+        ]
+        assert stream.date_added_first == min(obj.date_added for obj in expected)
+        assert stream.date_added_last == max(obj.date_added for obj in expected)
+    finally:
+        stream.close()
+
+
 @pytest.mark.parametrize(
     [
         "api_root_id",

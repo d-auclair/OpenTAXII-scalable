@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from opentaxii.persistence.api import (
         OpenTAXII2PersistenceAPI,
         OpenTAXIIPersistenceAPI,
+        STIXObjectStream,
     )
     from opentaxii.server import TAXII1Server, TAXII2Server
 
@@ -500,6 +501,37 @@ class Taxii2PersistenceManager:
         if not collection.can_read(context.account):
             raise NoReadPermission()
         return self.api.get_objects(
+            collection_id=collection.id,
+            limit=limit,
+            added_after=added_after,
+            next_kwargs=next_kwargs,
+            match_id=match_id,
+            match_type=match_type,
+            match_version=match_version,
+            match_spec_version=match_spec_version,
+        )
+
+    def get_objects_stream(
+        self,
+        api_root_id: uuid.UUID,
+        collection_id_or_alias: str,
+        limit: Optional[int] = None,
+        added_after: Optional[datetime.datetime] = None,
+        next_kwargs: Optional[Dict] = None,
+        match_id: Optional[List[str]] = None,
+        match_type: Optional[List[str]] = None,
+        match_version: Optional[List[str]] = None,
+        match_spec_version: Optional[List[str]] = None,
+    ) -> Optional["STIXObjectStream"]:
+        stream_method = getattr(self.api, "get_objects_stream", None)
+        if not callable(stream_method):
+            return None
+        collection = self.get_collection(
+            api_root_id=api_root_id, collection_id_or_alias=collection_id_or_alias
+        )
+        if not collection.can_read(context.account):
+            raise NoReadPermission()
+        return stream_method(
             collection_id=collection.id,
             limit=limit,
             added_after=added_after,

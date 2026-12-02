@@ -743,6 +743,38 @@ class TAXII2Server(BaseTAXIIServer):
     def objects_get_handler(self, api_root_id: uuid.UUID, collection_id_or_alias: str):
         filter_params = validate_list_filter_params(request.args, self.persistence.api)
         try:
+            object_stream = None
+            if filter_params.get("limit") is None:
+                object_stream = self.persistence.get_objects_stream(
+                    api_root_id=api_root_id,
+                    collection_id_or_alias=collection_id_or_alias,
+                    **filter_params,
+                )
+            if object_stream is not None:
+                if object_stream.date_added_first is None:
+                    object_stream.close()
+                    return make_taxii2_response({})
+                headers = {
+                    "X-TAXII-Date-Added-First": taxii2_datetimeformat(
+                        object_stream.date_added_first
+                    ),
+                    "X-TAXII-Date-Added-Last": taxii2_datetimeformat(
+                        object_stream.date_added_last
+                    ),
+                }
+                try:
+                    response = make_taxii2_streaming_response(
+                        stream_taxii2_object_envelope(
+                            object_stream.objects,
+                            more=False,
+                        ),
+                        extra_headers=headers,
+                    )
+                except Exception:
+                    object_stream.close()
+                    raise
+                response.call_on_close(object_stream.close)
+                return response
             objects, more, next_param = self.persistence.get_objects(
                 api_root_id=api_root_id,
                 collection_id_or_alias=collection_id_or_alias,

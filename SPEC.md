@@ -126,12 +126,15 @@ Retry-After: 60
 The retry interval is configurable. Reads and status requests are never
 subject to asynchronous write-queue admission limits.
 
-Collection object reads fully materialize the selected database result before
-responding so an unbounded request retains one consistent result set. The HTTP
-layer then serializes that result as a buffered stream of standard TAXII JSON
-syntax rather than constructing one envelope-sized string. Response headers
-and the opening envelope bytes are sent before individual objects are encoded;
-no padding, whitespace keepalives, or non-protocol fields are inserted.
+Unbounded PostgreSQL collection reads use a server-side cursor in a dedicated
+read-only, repeatable-read transaction. Header bounds and streamed rows share
+one database snapshot, while objects are fetched and encoded in small batches
+instead of being materialized as one Python object graph. Other databases and
+bounded pages retain the portable materialized path. The HTTP layer serializes
+both paths as a buffered stream of standard TAXII JSON syntax rather than
+constructing one envelope-sized string. Response headers and the opening
+envelope bytes are sent before streamed rows are fetched; no padding,
+whitespace keepalives, or non-protocol fields are inserted.
 
 ## Task Metadata
 

@@ -1,6 +1,7 @@
 import datetime
 import uuid
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from opentaxii.taxii2.entities import (
     ApiRoot,
@@ -10,6 +11,16 @@ from opentaxii.taxii2.entities import (
     STIXObject,
     VersionRecord,
 )
+
+
+@dataclass
+class STIXObjectStream:
+    """A consistent object iterator and the resources which own its snapshot."""
+
+    objects: Iterable[Dict]
+    date_added_first: Optional[datetime.datetime]
+    date_added_last: Optional[datetime.datetime]
+    close: Callable[[], None]
 
 
 class OpenTAXIIPersistenceAPI:
@@ -355,6 +366,21 @@ class OpenTAXII2PersistenceAPI:
         match_spec_version: Optional[List[str]] = None,
     ) -> Tuple[List[STIXObject], bool, Optional[str]]:
         raise NotImplementedError
+
+    def get_objects_stream(
+        self,
+        collection_id: uuid.UUID,
+        limit: Optional[int] = None,
+        added_after: Optional[datetime.datetime] = None,
+        next_kwargs: Optional[Dict] = None,
+        match_id: Optional[List[str]] = None,
+        match_type: Optional[List[str]] = None,
+        match_version: Optional[List[str]] = None,
+        match_spec_version: Optional[List[str]] = None,
+    ) -> Optional[STIXObjectStream]:
+        """Return a backend-owned stream, or ``None`` for materialized fallback."""
+
+        return None
 
     def add_objects(
         self,

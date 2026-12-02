@@ -104,9 +104,10 @@ backends use the portable locking and polling path. Do not start a worker pool
 inside each Gunicorn process.
 
 TAXII collection object responses use HTTP chunked transfer with standard JSON
-syntax. The selected database result is materialized first for consistency,
-then objects are encoded incrementally so proxies receive response bytes
-without waiting for one envelope-sized JSON string to be built in memory.
+syntax. Unbounded PostgreSQL reads use a read-only repeatable snapshot and a
+server-side cursor, fetching and encoding small row batches after response
+headers have been sent. Bounded pages and other databases retain the portable
+materialized path. No envelope-sized JSON string is built in memory.
 
 Asynchronous upserts are admitted as opaque, non-empty request bodies. JSON
 decoding and STIX object validation run in the queue worker; the initial
