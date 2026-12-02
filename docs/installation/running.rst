@@ -103,6 +103,11 @@ PostgreSQL uses ``SKIP LOCKED`` and ``LISTEN/NOTIFY``; other SQLAlchemy
 backends use the portable locking and polling path. Do not start a worker pool
 inside each Gunicorn process.
 
+TAXII collection object responses use HTTP chunked transfer with standard JSON
+syntax. The selected database result is materialized first for consistency,
+then objects are encoded incrementally so proxies receive response bytes
+without waiting for one envelope-sized JSON string to be built in memory.
+
 Asynchronous upserts are admitted as opaque, non-empty request bodies. JSON
 decoding and STIX object validation run in the queue worker; the initial
 pending status therefore reports zero counts until processing begins. Workers

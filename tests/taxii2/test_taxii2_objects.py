@@ -1246,6 +1246,13 @@ def test_objects(
             key: response.headers.get(key) for key in expected_headers
         } == expected_headers
     if (
+        method == "get"
+        and expected_status == 200
+        and isinstance(expected_content, dict)
+        and expected_content.get("objects")
+    ):
+        assert response.is_streamed
+    if (
         response.headers.get("Content-Type", "application/taxii+json;version=2.1")
         == "application/taxii+json;version=2.1"
     ):

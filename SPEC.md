@@ -126,6 +126,13 @@ Retry-After: 60
 The retry interval is configurable. Reads and status requests are never
 subject to asynchronous write-queue admission limits.
 
+Collection object reads fully materialize the selected database result before
+responding so an unbounded request retains one consistent result set. The HTTP
+layer then serializes that result as a buffered stream of standard TAXII JSON
+syntax rather than constructing one envelope-sized string. Response headers
+and the opening envelope bytes are sent before individual objects are encoded;
+no padding, whitespace keepalives, or non-protocol fields are inserted.
+
 ## Task Metadata
 
 The durable internal status record contains enough information to identify and

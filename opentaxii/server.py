@@ -48,7 +48,11 @@ from .entities import Account
 from .exceptions import UnauthorizedException
 from .local import context
 from .persistence import Taxii1PersistenceManager, Taxii2PersistenceManager
-from .taxii2.http import make_taxii2_response
+from .taxii2.http import (
+    make_taxii2_response,
+    make_taxii2_streaming_response,
+    stream_taxii2_object_envelope,
+)
 from .taxii.bindings import ALL_PROTOCOL_BINDINGS, MESSAGE_BINDINGS, SERVICE_BINDINGS
 from .taxii.exceptions import FailureStatus, StatusMessageException, raise_failure
 from .taxii.http import (
@@ -749,18 +753,6 @@ class TAXII2Server(BaseTAXIIServer):
                 raise Unauthorized()
             raise NotFound()
         if objects:
-            response = {
-                "more": more,
-                "objects": [
-                    {
-                        "id": obj.id,
-                        "type": obj.type,
-                        "spec_version": obj.spec_version,
-                        **obj.serialized_data,
-                    }
-                    for obj in objects
-                ],
-            }
             headers = {
                 "X-TAXII-Date-Added-First": taxii2_datetimeformat(
                     min(obj.date_added for obj in objects)
@@ -769,15 +761,24 @@ class TAXII2Server(BaseTAXIIServer):
                     max(obj.date_added for obj in objects)
                 ),
             }
-            if more:
-                response["next"] = next_param
-        else:
-            response = {}
-            headers = {}
-        return make_taxii2_response(
-            response,
-            extra_headers=headers,
-        )
+            streamed_objects = (
+                {
+                    "id": obj.id,
+                    "type": obj.type,
+                    "spec_version": obj.spec_version,
+                    **obj.serialized_data,
+                }
+                for obj in objects
+            )
+            return make_taxii2_streaming_response(
+                stream_taxii2_object_envelope(
+                    streamed_objects,
+                    more=more,
+                    next_param=next_param,
+                ),
+                extra_headers=headers,
+            )
+        return make_taxii2_response({})
 
     def objects_post_handler(self, api_root_id: uuid.UUID, collection_id_or_alias: str):
         try:
