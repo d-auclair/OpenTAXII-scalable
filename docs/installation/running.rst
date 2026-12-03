@@ -30,7 +30,7 @@ Example supervisord configuration file:
             --workers 2
             --log-level info
             --log-file -
-            --timeout 300
+            --timeout 600
             --bind localhost:9000
             --config python:opentaxii.http
     environment =
