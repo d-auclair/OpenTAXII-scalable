@@ -750,8 +750,20 @@ class TAXII2Server(BaseTAXIIServer):
                     **filter_params,
                 )
             if object_stream is not None:
+                def _close_object_stream():
+                    try:
+                        object_stream.close()
+                    except Exception:
+                        # A cleanup failure must not truncate a response whose
+                        # rows and closing JSON tokens were already produced.
+                        log.exception(
+                            "taxii2.objects.stream_close_failed",
+                            api_root_id=str(api_root_id),
+                            collection_id_or_alias=collection_id_or_alias,
+                        )
+
                 if object_stream.date_added_first is None:
-                    object_stream.close()
+                    _close_object_stream()
                     return make_taxii2_response({})
                 headers = {
                     "X-TAXII-Date-Added-First": taxii2_datetimeformat(
@@ -761,18 +773,31 @@ class TAXII2Server(BaseTAXIIServer):
                         object_stream.date_added_last
                     ),
                 }
-                try:
-                    response = make_taxii2_streaming_response(
-                        stream_taxii2_object_envelope(
+
+                def _response_chunks():
+                    try:
+                        yield from stream_taxii2_object_envelope(
                             object_stream.objects,
                             more=False,
-                        ),
+                        )
+                    except Exception:
+                        log.exception(
+                            "taxii2.objects.stream_failed",
+                            api_root_id=str(api_root_id),
+                            collection_id_or_alias=collection_id_or_alias,
+                        )
+                        _close_object_stream()
+                        raise
+
+                try:
+                    response = make_taxii2_streaming_response(
+                        _response_chunks(),
                         extra_headers=headers,
                     )
                 except Exception:
-                    object_stream.close()
+                    _close_object_stream()
                     raise
-                response.call_on_close(object_stream.close)
+                response.call_on_close(_close_object_stream)
                 return response
             objects, more, next_param = self.persistence.get_objects(
                 api_root_id=api_root_id,

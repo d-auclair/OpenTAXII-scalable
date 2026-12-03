@@ -1284,8 +1284,20 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             closed = True
             try:
                 session.close()
-            finally:
+            except Exception:
+                # Cleanup must not turn a successfully exhausted row stream
+                # into a truncated HTTP response.
+                log.exception(
+                    "taxii2.objects.stream_session_close_failed",
+                    collection_id=str(collection_id),
+                )
+            try:
                 connection.close()
+            except Exception:
+                log.exception(
+                    "taxii2.objects.stream_connection_close_failed",
+                    collection_id=str(collection_id),
+                )
 
         filter_kwargs = {
             "collection_id": collection_id,
@@ -1329,6 +1341,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             raise
 
         def _objects():
+            completed = False
             try:
                 for object_id, object_type, spec_version, serialized_data in rows:
                     yield {
@@ -1337,8 +1350,14 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                         "spec_version": spec_version,
                         **serialized_data,
                     }
+                completed = True
             finally:
-                _close()
+                # On normal exhaustion the HTTP response owns cleanup through
+                # call_on_close(). This lets the envelope emit its closing
+                # JSON tokens before database cleanup begins. Still clean up
+                # immediately on cursor errors or abandoned iteration.
+                if not completed:
+                    _close()
 
         return STIXObjectStream(
             objects=_objects(),

@@ -1317,8 +1317,85 @@ def test_unbounded_objects_uses_backend_owned_stream(authenticated_client):
         ],
     }
     get_objects.assert_not_called()
+    close_stream.assert_not_called()
     response.close()
-    close_stream.assert_called()
+    close_stream.assert_called_once()
+
+
+def test_unbounded_objects_cleanup_failure_does_not_truncate(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    close_stream = Mock(side_effect=RuntimeError("cleanup failed"))
+    expected = {
+        "id": STIX_OBJECTS[0].id,
+        "type": STIX_OBJECTS[0].type,
+        "spec_version": STIX_OBJECTS[0].spec_version,
+        **STIX_OBJECTS[0].serialized_data,
+    }
+    object_stream = STIXObjectStream(
+        objects=iter((expected,)),
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[0].date_added,
+        close=close_stream,
+    )
+    with (
+        patch.object(
+            taxii2_server.persistence,
+            "get_objects_stream",
+            return_value=object_stream,
+        ),
+        patch("opentaxii.server.log.exception") as log_exception,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+        )
+
+        assert response.data.endswith(b"]}")
+        assert json.loads(response.data) == {"more": False, "objects": [expected]}
+        response.close()
+
+    close_stream.assert_called_once()
+    log_exception.assert_called_once()
+    assert log_exception.call_args.args[0] == "taxii2.objects.stream_close_failed"
+
+
+def test_unbounded_objects_logs_midstream_failure(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    close_stream = Mock()
+
+    def failing_objects():
+        yield {"id": "indicator--one"}
+        raise RuntimeError("cursor failed")
+
+    object_stream = STIXObjectStream(
+        objects=failing_objects(),
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[0].date_added,
+        close=close_stream,
+    )
+    with (
+        patch.object(
+            taxii2_server.persistence,
+            "get_objects_stream",
+            return_value=object_stream,
+        ),
+        patch("opentaxii.server.log.exception") as log_exception,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+            buffered=False,
+        )
+        with pytest.raises(RuntimeError, match="cursor failed"):
+            b"".join(response.response)
+
+    close_stream.assert_called_once()
+    assert any(
+        call.args[0] == "taxii2.objects.stream_failed"
+        for call in log_exception.call_args_list
+    )
 
 
 def test_bulk_delete_objects(authenticated_client):

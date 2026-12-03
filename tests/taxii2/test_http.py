@@ -1,6 +1,8 @@
 import json
 import uuid
 
+import pytest
+
 from opentaxii.taxii2.http import (
     make_taxii2_streaming_response,
     stream_taxii2_object_envelope,
@@ -45,6 +47,60 @@ def test_stream_taxii2_object_envelope_preserves_next_parameter():
         ],
         "next": "next-token",
     }
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 7, 64 * 1024])
+def test_stream_taxii2_object_envelope_closes_empty_envelope(chunk_size):
+    payload = "".join(
+        stream_taxii2_object_envelope(iter(()), more=False, chunk_size=chunk_size)
+    )
+
+    assert payload == '{"more": false, "objects": []}'
+    assert payload.endswith("]}")
+    assert json.loads(payload) == {"more": False, "objects": []}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 17, 64 * 1024])
+def test_streaming_response_closes_large_json_envelope(chunk_size):
+    expected = {
+        "more": False,
+        "objects": [
+            {
+                "id": "indicator--large",
+                "description": 'quoted "value" and unicode \N{SNOWMAN} ' * 10000,
+            }
+        ],
+    }
+    response = make_taxii2_streaming_response(
+        stream_taxii2_object_envelope(
+            iter(expected["objects"]), more=False, chunk_size=chunk_size
+        )
+    )
+
+    payload = b"".join(response.iter_encoded())
+    assert payload.endswith(b"]}")
+    assert json.loads(payload) == expected
+
+
+def test_streaming_response_finishes_envelope_before_close_callback():
+    events = []
+
+    def objects():
+        yield {"id": "indicator--one"}
+        events.append("objects-exhausted")
+
+    response = make_taxii2_streaming_response(
+        stream_taxii2_object_envelope(objects(), more=False, chunk_size=1)
+    )
+    response.call_on_close(lambda: events.append("response-closed"))
+
+    payload = b"".join(response.iter_encoded())
+    assert payload.endswith(b"]}")
+    assert json.loads(payload)["objects"] == [{"id": "indicator--one"}]
+    assert events == ["objects-exhausted"]
+
+    response.close()
+    assert events == ["objects-exhausted", "response-closed"]
 
 
 def test_make_taxii2_streaming_response_does_not_set_content_length():
