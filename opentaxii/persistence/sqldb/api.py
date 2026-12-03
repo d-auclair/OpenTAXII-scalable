@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from functools import reduce
-from typing import Dict, List, Optional, Tuple, no_type_check
+from typing import Dict, Iterator, List, Optional, Tuple, no_type_check
 
 import six
 import sqlalchemy
@@ -1276,12 +1276,29 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
         session = Session(bind=connection)
         closed = False
+        row_iterator: Optional[Iterator] = None
 
         def _close():
-            nonlocal closed
+            nonlocal closed, row_iterator
             if closed:
                 return
             closed = True
+            if row_iterator is not None:
+                try:
+                    # A PostgreSQL named cursor must be closed before its
+                    # transaction. Otherwise rollback invalidates it and the
+                    # pool emits "named cursor isn't valid anymore" while
+                    # performing its own delayed cleanup.
+                    close_iterator = getattr(row_iterator, "close", None)
+                    if close_iterator is not None:
+                        close_iterator()
+                except Exception:
+                    log.exception(
+                        "taxii2.objects.stream_cursor_close_failed",
+                        collection_id=str(collection_id),
+                    )
+                finally:
+                    row_iterator = None
             try:
                 session.close()
             except Exception:
@@ -1336,6 +1353,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 stream_results=True,
                 max_row_buffer=STREAM_OBJECTS_BATCH_SIZE,
             ).yield_per(STREAM_OBJECTS_BATCH_SIZE)
+            row_iterator = iter(rows)
         except Exception:
             _close()
             raise
@@ -1343,7 +1361,14 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         def _objects():
             completed = False
             try:
-                for object_id, object_type, spec_version, serialized_data in rows:
+                iterator = row_iterator
+                assert iterator is not None
+                for (
+                    object_id,
+                    object_type,
+                    spec_version,
+                    serialized_data,
+                ) in iterator:
                     yield {
                         "id": object_id,
                         "type": object_type,

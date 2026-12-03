@@ -1,5 +1,6 @@
 import datetime
 import json
+import logging
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -827,6 +828,31 @@ def test_get_objects_stream(taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_obje
         assert stream.date_added_last == max(obj.date_added for obj in expected)
     finally:
         stream.close()
+
+
+def test_get_objects_stream_closes_cursor_before_transaction(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI,
+    db_stix_objects,
+    caplog,
+):
+    stream = taxii2_sqldb_api.get_objects_stream(
+        collection_id=COLLECTIONS[5].id,
+        match_version=["all"],
+    )
+    if taxii2_sqldb_api.db.engine.dialect.name != "postgresql":
+        assert stream is None
+        return
+
+    assert stream is not None
+    with caplog.at_level(logging.ERROR, logger="sqlalchemy.pool.impl.QueuePool"):
+        objects = iter(stream.objects)
+        next(objects)
+        objects.close()
+        stream.close()
+
+    assert not any(
+        "Error closing cursor" in record.getMessage() for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize(
