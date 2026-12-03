@@ -1398,6 +1398,38 @@ def test_unbounded_objects_logs_midstream_failure(authenticated_client):
     )
 
 
+def test_unbounded_objects_logs_abandoned_response(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    close_stream = Mock()
+    object_stream = STIXObjectStream(
+        objects=iter(({"id": "indicator--one"},)),
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[0].date_added,
+        close=close_stream,
+    )
+    with (
+        patch.object(
+            taxii2_server.persistence,
+            "get_objects_stream",
+            return_value=object_stream,
+        ),
+        patch("opentaxii.server.log.warning") as log_warning,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+            buffered=False,
+        )
+        response.close()
+
+    close_stream.assert_called_once()
+    assert any(
+        call.args[0] == "taxii2.objects.stream_aborted"
+        for call in log_warning.call_args_list
+    )
+
+
 def test_bulk_delete_objects(authenticated_client):
     object_ids = [STIX_OBJECTS[0].id, STIX_OBJECTS[1].id]
     taxii2_server = authenticated_client.application.taxii_server.servers.taxii2

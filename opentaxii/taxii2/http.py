@@ -86,4 +86,8 @@ def make_taxii2_streaming_response(
     response = Response(chunks, status=status)
     response.content_type = "application/taxii+json;version=2.1"
     response.headers.update(extra_headers or {})
+    # Preserve incremental delivery through common reverse proxies. These
+    # headers do not alter the TAXII representation or add bytes to its body.
+    response.headers.setdefault("Cache-Control", "no-transform")
+    response.headers.setdefault("X-Accel-Buffering", "no")
     return response

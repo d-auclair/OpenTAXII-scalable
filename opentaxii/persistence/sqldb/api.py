@@ -49,8 +49,8 @@ log = structlog.getLogger(__name__)
 YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
-STREAM_OBJECTS_BATCH_SIZE = 10
-DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 300
+DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 1
+DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
     "workers": 2,
@@ -555,6 +555,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         create_tables=False,
         upsert_batch_size=DEFAULT_UPSERT_BATCH_SIZE,
         delete_batch_size=DEFAULT_DELETE_BATCH_SIZE,
+        stream_objects_batch_size=DEFAULT_STREAM_OBJECTS_BATCH_SIZE,
         stream_idle_transaction_timeout_seconds=(
             DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS
         ),
@@ -567,6 +568,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         super().__init__(db_connection, create_tables, **engine_parameters)
         self.upsert_batch_size = max(1, int(upsert_batch_size))
         self.delete_batch_size = max(1, int(delete_batch_size))
+        self.stream_objects_batch_size = max(1, int(stream_objects_batch_size))
         self.stream_idle_transaction_timeout_seconds = max(
             0, int(stream_idle_transaction_timeout_seconds)
         )
@@ -1351,8 +1353,8 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             )
             rows = rows.execution_options(
                 stream_results=True,
-                max_row_buffer=STREAM_OBJECTS_BATCH_SIZE,
-            ).yield_per(STREAM_OBJECTS_BATCH_SIZE)
+                max_row_buffer=self.stream_objects_batch_size,
+            ).yield_per(self.stream_objects_batch_size)
             row_iterator = iter(rows)
         except Exception:
             _close()
@@ -1407,7 +1409,15 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             # PostgreSQL versions before 9.6 do not expose this setting.
             log.warning("taxii2.stream_idle_transaction_timeout.unsupported")
             return
-        if int(setting) != 0:
+        effective_timeout_milliseconds = int(setting)
+        if effective_timeout_milliseconds != 0:
+            effective_timeout_seconds = effective_timeout_milliseconds / 1000
+            if effective_timeout_seconds < timeout_seconds:
+                log.warning(
+                    "taxii2.stream_idle_transaction_timeout.shorter_than_fallback",
+                    effective_seconds=effective_timeout_seconds,
+                    configured_fallback_seconds=timeout_seconds,
+                )
             return
         session.execute(
             sqlalchemy.text(

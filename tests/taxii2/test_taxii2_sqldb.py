@@ -40,11 +40,30 @@ from tests.taxii2.utils import (
 
 def test_stream_idle_timeout_preserves_existing_setting(taxii2_sqldb_api):
     session = Mock()
-    session.execute.return_value.scalar_one_or_none.return_value = "60000"
+    session.execute.return_value.scalar_one_or_none.return_value = "1200000"
 
     taxii2_sqldb_api._ensure_postgresql_stream_idle_timeout(session)
 
     assert session.execute.call_count == 1
+
+
+def test_stream_idle_timeout_warns_when_existing_setting_is_shorter(
+    taxii2_sqldb_api,
+):
+    session = Mock()
+    session.execute.return_value.scalar_one_or_none.return_value = "60000"
+
+    with patch("opentaxii.persistence.sqldb.api.log.warning") as warning:
+        taxii2_sqldb_api._ensure_postgresql_stream_idle_timeout(session)
+
+    assert session.execute.call_count == 1
+    warning.assert_called_once_with(
+        "taxii2.stream_idle_transaction_timeout.shorter_than_fallback",
+        effective_seconds=60,
+        configured_fallback_seconds=(
+            taxii2_sqldb_api.stream_idle_transaction_timeout_seconds
+        ),
+    )
 
 
 def test_stream_idle_timeout_sets_transaction_local_fallback(taxii2_sqldb_api):

@@ -126,10 +126,14 @@ Properties
           - ``create_tables`` — boolean, if true, create tables on startup
           - ``stream_idle_transaction_timeout_seconds`` — PostgreSQL-only,
             transaction-local fallback timeout for an idle unbounded read
-            stream (default: 300 seconds). It is applied only when the
+            stream (default: 900 seconds). It is applied only when the
             session's effective ``idle_in_transaction_session_timeout`` is
             disabled; configured database or role values are preserved. Set
             to ``0`` to disable this fallback.
+          - ``stream_objects_batch_size`` — number of PostgreSQL rows fetched
+            at once by an unbounded read stream (default: 1). Increasing this
+            reduces cursor round trips but increases memory use and the time
+            that the transaction can remain idle while rows are transmitted.
 
       - ``max_content_length`` — TAXII 2 request-body limit in bytes. The body
         is rejected while streaming, before JSON parsing. Required field.

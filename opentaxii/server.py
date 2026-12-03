@@ -1,6 +1,7 @@
 import functools
 import importlib
 import json
+import time
 import uuid
 
 try:
@@ -750,7 +751,14 @@ class TAXII2Server(BaseTAXIIServer):
                     **filter_params,
                 )
             if object_stream is not None:
+                object_stream_closed = False
+                stream_id = str(uuid.uuid4())
+
                 def _close_object_stream():
+                    nonlocal object_stream_closed
+                    if object_stream_closed:
+                        return
+                    object_stream_closed = True
                     try:
                         object_stream.close()
                     except Exception:
@@ -758,6 +766,7 @@ class TAXII2Server(BaseTAXIIServer):
                         # rows and closing JSON tokens were already produced.
                         log.exception(
                             "taxii2.objects.stream_close_failed",
+                            stream_id=stream_id,
                             api_root_id=str(api_root_id),
                             collection_id_or_alias=collection_id_or_alias,
                         )
@@ -775,19 +784,56 @@ class TAXII2Server(BaseTAXIIServer):
                 }
 
                 def _response_chunks():
+                    started_at = time.monotonic()
+                    chunks_yielded = 0
+                    completed = False
+                    log.info(
+                        "taxii2.objects.stream_started",
+                        stream_id=stream_id,
+                        api_root_id=str(api_root_id),
+                        collection_id_or_alias=collection_id_or_alias,
+                    )
                     try:
-                        yield from stream_taxii2_object_envelope(
+                        for chunk in stream_taxii2_object_envelope(
                             object_stream.objects,
                             more=False,
+                        ):
+                            chunks_yielded += 1
+                            yield chunk
+                        completed = True
+                        log.info(
+                            "taxii2.objects.stream_completed",
+                            stream_id=stream_id,
+                            api_root_id=str(api_root_id),
+                            collection_id_or_alias=collection_id_or_alias,
+                            chunks_yielded=chunks_yielded,
+                            elapsed_seconds=round(time.monotonic() - started_at, 3),
                         )
+                    except GeneratorExit:
+                        # The WSGI server closes the iterable this way when a
+                        # client or intermediary abandons an active response.
+                        log.warning(
+                            "taxii2.objects.stream_aborted",
+                            stream_id=stream_id,
+                            api_root_id=str(api_root_id),
+                            collection_id_or_alias=collection_id_or_alias,
+                            chunks_yielded=chunks_yielded,
+                            elapsed_seconds=round(time.monotonic() - started_at, 3),
+                        )
+                        raise
                     except Exception:
                         log.exception(
                             "taxii2.objects.stream_failed",
+                            stream_id=stream_id,
                             api_root_id=str(api_root_id),
                             collection_id_or_alias=collection_id_or_alias,
+                            chunks_yielded=chunks_yielded,
+                            elapsed_seconds=round(time.monotonic() - started_at, 3),
                         )
-                        _close_object_stream()
                         raise
+                    finally:
+                        if not completed:
+                            _close_object_stream()
 
                 try:
                     response = make_taxii2_streaming_response(

@@ -108,5 +108,7 @@ def test_make_taxii2_streaming_response_does_not_set_content_length():
 
     assert response.is_streamed
     assert response.headers["Content-Type"] == "application/taxii+json;version=2.1"
+    assert response.headers["Cache-Control"] == "no-transform"
+    assert response.headers["X-Accel-Buffering"] == "no"
     assert "Content-Length" not in response.headers
     assert b"".join(response.iter_encoded()) == b"{}"

@@ -109,9 +109,12 @@ server-side cursor, fetching and encoding small row batches after response
 headers have been sent. Bounded pages and other databases retain the portable
 materialized path. No envelope-sized JSON string is built in memory.
 If PostgreSQL's effective ``idle_in_transaction_session_timeout`` is disabled,
-OpenTAXII applies a transaction-local 300-second fallback to these streaming
-read sessions. Configure ``stream_idle_transaction_timeout_seconds`` on the
-TAXII 2 SQL persistence API to change it or set it to ``0`` to opt out.
+OpenTAXII applies a transaction-local 900-second fallback to these streaming
+read sessions. Each row is fetched individually by default so large objects
+do not accumulate while the transaction is idle. Configure
+``stream_idle_transaction_timeout_seconds`` and ``stream_objects_batch_size``
+on the TAXII 2 SQL persistence API to tune these values; set the timeout to
+``0`` to opt out.
 
 Asynchronous upserts are admitted as opaque, non-empty request bodies. JSON
 decoding and STIX object validation run in the queue worker; the initial

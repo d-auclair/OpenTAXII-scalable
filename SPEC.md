@@ -138,9 +138,12 @@ whitespace keepalives, or non-protocol fields are inserted.
 
 Streaming PostgreSQL sessions preserve any effective database, role, or
 connection-level `idle_in_transaction_session_timeout`. If it is disabled,
-OpenTAXII applies a transaction-local fallback of 300 seconds (configurable as
+OpenTAXII applies a transaction-local fallback of 900 seconds (configurable as
 `stream_idle_transaction_timeout_seconds`, with `0` disabling the fallback)
 so an abandoned client cannot leave the snapshot transaction open forever.
+The cursor fetches one object per batch by default (configurable as
+`stream_objects_batch_size`) to bound memory and reduce transaction-idle time
+while large objects are transmitted.
 
 ## Task Metadata
 
