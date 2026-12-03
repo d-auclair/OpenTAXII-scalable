@@ -29,6 +29,7 @@ Default configuration file looks like this:
 
     support_basic_auth: yes
     return_server_error_details: no
+    max_content_length: 209715200
 
     auth_api:
       class: opentaxii.auth.sqldb.SQLDatabaseAPI
@@ -69,7 +70,7 @@ An example of custom configuration that allows OpenTAXII to connect to productio
       parameters:
         db_connection: postgresql://username:P@ssword@db.example.com:5432/databasename
         create_tables: yes
-        secret: SECRET-STRING-NEEDS-TO-BE-CHANGED
+        secret: replace-with-a-long-random-production-secret
 
     taxii1:
       persistence_api:
@@ -85,6 +86,9 @@ Properties
     - ``domain`` — domain that will be used in service URLs in TAXII responses.
     - ``support_basic_auth`` — enable/disable Basic Authentication support. If disabled, only JWT authentication is allowed.
     - ``return_server_error_details`` — allow OpenTAXII to return error details in error-status TAXII response.
+    - ``max_content_length`` — global request-body limit in bytes for TAXII 1
+      and management endpoints. Bodies are rejected while streaming, before
+      XML, form, or JSON parsing.
     - ``auth_api`` — configuration properties for Authentication API implementation.
 
       - ``class`` — the full import name of the class to use
@@ -92,8 +96,9 @@ Properties
 
         - ``db_connection`` — the database connetion string
         - ``create_tables`` — boolean, if true, create tables on startup
-        - ``secret`` — the secret with which the generated tokens are encoded
-        - ``token_ttl_secs`` — time that generated tokens are valid
+        - ``secret`` — the secret used to sign generated tokens. The built-in
+          default is insecure and logs an ERROR; replace it in production.
+        - ``token_ttl_secs`` — number of seconds that generated tokens are valid
 
     - ``taxii1`` — taxii1-specific settings
 
@@ -119,8 +124,15 @@ Properties
 
           - ``db_connection`` — the database connetion string
           - ``create_tables`` — boolean, if true, create tables on startup
+          - ``stream_idle_transaction_timeout_seconds`` — PostgreSQL-only,
+            transaction-local fallback timeout for an idle unbounded read
+            stream (default: 300 seconds). It is applied only when the
+            session's effective ``idle_in_transaction_session_timeout`` is
+            disabled; configured database or role values are preserved. Set
+            to ``0`` to disable this fallback.
 
-      - ``max_content_length`` — the maximum size of the request body in bytes that the server can support. Required field
+      - ``max_content_length`` — TAXII 2 request-body limit in bytes. The body
+        is rejected while streaming, before JSON parsing. Required field.
       - ``allow_custom_properties`` — boolean, if true, allow custom stix2 properties when posting objects (default: true)
       - ``public_discovery`` - boolean, if true, do not require authentication for discovery of api roots (default: false)
       - ``title`` - title of the server, returned as part of the discovery of api roots. Required field

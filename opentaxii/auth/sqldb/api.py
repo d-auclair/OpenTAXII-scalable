@@ -17,6 +17,22 @@ __all__ = ["SQLDatabaseAPI"]
 log = structlog.getLogger(__name__)
 
 
+INSECURE_DEFAULT_SECRETS = frozenset(
+    {
+        "SECRET-STRING-NEEDS-TO-BE-CHANGED",
+        "notVerySecret",
+        "not-secret",
+    }
+)
+MAX_LOG_USERNAME_LENGTH = 256
+
+
+def _log_username(username: str) -> str:
+    if len(username) <= MAX_LOG_USERNAME_LENGTH:
+        return username
+    return username[:MAX_LOG_USERNAME_LENGTH] + "..."
+
+
 class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
 
     BASEMODEL = Base
@@ -43,21 +59,28 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
         :param engine_parameters=None: if defined, these arguments would be passed
             to sqlalchemy.create_engine
         """
-        super().__init__(db_connection, create_tables, **engine_parameters)
-        if not secret:
+        if not isinstance(secret, str) or not secret.strip():
+            log.error("auth.signing_secret_missing")
             raise ValueError(
                 "Secret is not defined for %s.%s"
                 % (self.__module__, self.__class__.__name__)
             )
+        if secret.strip() in INSECURE_DEFAULT_SECRETS:
+            # Keep development and test deployments usable, but make the unsafe
+            # production configuration conspicuous without disclosing the secret.
+            log.error("auth.signing_secret_insecure_default")
+        super().__init__(db_connection, create_tables, **engine_parameters)
         self.secret = secret
-        self.token_ttl_secs = token_ttl_secs or 60 * 60  # 60min
+        self.token_ttl_secs = 60 * 60 if token_ttl_secs is None else token_ttl_secs
 
     def authenticate(self, username: str, password: str) -> str | None:
         try:
             account = self.db.session.query(Account).filter_by(username=username).one()
         except exc.NoResultFound:
+            log.warning("auth.credentials_invalid", username=_log_username(username))
             return None
         if not account.is_password_valid(password):
+            log.warning("auth.credentials_invalid", username=_log_username(username))
             return None
         return self._generate_token(account.id, ttl=self.token_ttl_secs)
 
@@ -114,8 +137,8 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
         return account_to_account_entity(account)
 
     def _generate_token(self, account_id, ttl=None):
-        ttl = ttl or self.token_ttl_secs
-        exp = datetime.utcnow() + timedelta(minutes=ttl)
+        ttl = self.token_ttl_secs if ttl is None else ttl
+        exp = datetime.utcnow() + timedelta(seconds=ttl)
         return jwt.encode(
             {'account_id': account_id, 'exp': exp},
             self.secret,
@@ -126,10 +149,10 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
         try:
             payload = jwt.decode(token, self.secret, algorithms=["HS256"])
         except jwt.ExpiredSignatureError:
-            log.warning('Invalid token used', token=token)
+            log.warning("auth.token_invalid", reason="expired")
             return
         except jwt.DecodeError:
-            log.warning('Can not decode a token', token=token)
+            log.warning("auth.token_invalid", reason="decode_failed")
             return
 
         return payload.get('account_id')

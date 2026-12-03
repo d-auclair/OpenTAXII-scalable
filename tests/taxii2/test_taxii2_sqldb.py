@@ -1,6 +1,6 @@
 import datetime
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -35,6 +35,27 @@ from tests.taxii2.utils import (
     NOW,
     STIX_OBJECTS,
 )
+
+
+def test_stream_idle_timeout_preserves_existing_setting(taxii2_sqldb_api):
+    session = Mock()
+    session.execute.return_value.scalar_one_or_none.return_value = "60000"
+
+    taxii2_sqldb_api._ensure_postgresql_stream_idle_timeout(session)
+
+    assert session.execute.call_count == 1
+
+
+def test_stream_idle_timeout_sets_transaction_local_fallback(taxii2_sqldb_api):
+    session = Mock()
+    session.execute.return_value.scalar_one_or_none.return_value = "0"
+
+    taxii2_sqldb_api._ensure_postgresql_stream_idle_timeout(session)
+
+    assert session.execute.call_count == 2
+    assert session.execute.call_args.args[1] == {
+        "timeout": f"{taxii2_sqldb_api.stream_idle_transaction_timeout_seconds}s"
+    }
 
 
 @pytest.mark.parametrize(

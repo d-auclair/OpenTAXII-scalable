@@ -50,6 +50,7 @@ YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
 STREAM_OBJECTS_BATCH_SIZE = 10
+DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 300
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
     "workers": 2,
@@ -554,6 +555,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         create_tables=False,
         upsert_batch_size=DEFAULT_UPSERT_BATCH_SIZE,
         delete_batch_size=DEFAULT_DELETE_BATCH_SIZE,
+        stream_idle_transaction_timeout_seconds=(
+            DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS
+        ),
         only_keep_latest_version=False,
         async_queue=None,
         verify_indexes=True,
@@ -563,6 +567,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         super().__init__(db_connection, create_tables, **engine_parameters)
         self.upsert_batch_size = max(1, int(upsert_batch_size))
         self.delete_batch_size = max(1, int(delete_batch_size))
+        self.stream_idle_transaction_timeout_seconds = max(
+            0, int(stream_idle_transaction_timeout_seconds)
+        )
         self.only_keep_latest_version = bool(only_keep_latest_version)
         self.async_allow_custom_properties = True
         self.configure_async_queue(async_queue or {})
@@ -1294,6 +1301,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             # Establish one read-only repeatable snapshot before calculating
             # headers. The row cursor below remains in this same transaction.
             session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
+            self._ensure_postgresql_stream_idle_timeout(session)
             bounds_query, _ = self._filtered_objects_query(
                 ordered=False, **filter_kwargs
             )
@@ -1337,6 +1345,36 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             date_added_first=date_added_first,
             date_added_last=date_added_last,
             close=_close,
+        )
+
+    def _ensure_postgresql_stream_idle_timeout(self, session: Session) -> None:
+        """Set a transaction-local safety timeout only when PostgreSQL has none."""
+
+        timeout_seconds = self.stream_idle_transaction_timeout_seconds
+        if timeout_seconds == 0:
+            return
+        setting = session.execute(
+            sqlalchemy.text(
+                "SELECT setting FROM pg_settings "
+                "WHERE name = 'idle_in_transaction_session_timeout'"
+            )
+        ).scalar_one_or_none()
+        if setting is None:
+            # PostgreSQL versions before 9.6 do not expose this setting.
+            log.warning("taxii2.stream_idle_transaction_timeout.unsupported")
+            return
+        if int(setting) != 0:
+            return
+        session.execute(
+            sqlalchemy.text(
+                "SELECT set_config("
+                "'idle_in_transaction_session_timeout', :timeout, true)"
+            ),
+            {"timeout": f"{timeout_seconds}s"},
+        )
+        log.info(
+            "taxii2.stream_idle_transaction_timeout.applied",
+            seconds=timeout_seconds,
         )
 
     def _database_now(self):

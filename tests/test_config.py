@@ -66,6 +66,7 @@ DEFAULT_BASE_VALUES = {
     "domain": "localhost:9000",
     "support_basic_auth": True,
     "return_server_error_details": False,
+    "max_content_length": 209715200,
     "logging": {"opentaxii": "info", "root": "info"},
     "auth_api": {
         "class": "other.test.AuthClass",
@@ -93,6 +94,7 @@ DEFAULT_TAXII2_VALUES = {
             "db_connection": "sqlite:////tmp/data.db",
             "delete_batch_size": 400,
             "require_indexes": False,
+            "stream_idle_transaction_timeout_seconds": 300,
             "upsert_batch_size": 1000,
             "verify_indexes": True,
         },

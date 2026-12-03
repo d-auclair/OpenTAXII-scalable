@@ -15,6 +15,18 @@ from opentaxii.taxii2.utils import DATETIMEFORMAT
 
 log = structlog.get_logger(__name__)
 
+MAX_LOG_FIELD_LENGTH = 256
+MAX_VALIDATION_REASON_LENGTH = 1024
+
+
+def _bounded_text(value, limit: int):
+    if value is None:
+        return None
+    value = str(value)
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "..."
+
 
 def validate_envelope(
     json_data: Union[str, bytes, Mapping], allow_custom: bool = False
@@ -34,21 +46,44 @@ def validate_envelope(
             data = json.loads(json_data)
         except json.JSONDecodeError as e:
             raise ValidationError(f"Invalid json: {str(e)}") from e
+    if not isinstance(data, Mapping):
+        raise ValidationError("Envelope must be a JSON object")
     if "objects" not in data:
         raise ValidationError("No objects")
-    for index, item in enumerate(data["objects"]):
-        try:
-            parse(item, allow_custom)
-        except STIXError as e:
+    objects = data["objects"]
+    if not isinstance(objects, list):
+        raise ValidationError("'objects' must be a list")
+    for index, item in enumerate(objects):
+        if not isinstance(item, Mapping):
             log.error(
                 "taxii2.envelope.object.invalid",
                 index=index,
-                stix_id=item.get("id"),
-                stix_type=item.get("type"),
-                error=str(e),
+                stix_id=None,
+                stix_type=None,
+                error="STIX object must be a JSON object",
             )
             raise ValidationError(
-                f"Invalid stix object: {json.dumps(item)}; {str(e)}"
+                f"Invalid STIX object at index {index}: "
+                "STIX object must be a JSON object"
+            )
+        stix_id = item.get("id")
+        stix_type = item.get("type")
+        try:
+            parse(item, allow_custom)
+        except STIXError as e:
+            reason = _bounded_text(e, MAX_VALIDATION_REASON_LENGTH)
+            log.error(
+                "taxii2.envelope.object.invalid",
+                index=index,
+                stix_id=_bounded_text(stix_id, MAX_LOG_FIELD_LENGTH),
+                stix_type=_bounded_text(stix_type, MAX_LOG_FIELD_LENGTH),
+                error=reason,
+            )
+            identity = ""
+            if stix_id:
+                identity = f" (id={_bounded_text(stix_id, MAX_LOG_FIELD_LENGTH)})"
+            raise ValidationError(
+                f"Invalid STIX object at index {index}{identity}: {reason}"
             ) from e
 
 

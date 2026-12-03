@@ -28,10 +28,13 @@ Common configuration parameters are:
 
 --------------------
 
-Setting up  authentication is done with the following two variables:
+Set the authentication signing secret with the following variable:
 
-``OPENTAXII_SECRET`` : (optional)
-    This is the secret with which the generated token is encoded.
+``DOCKER_OPENTAXII_AUTH_SECRET`` : (required in production)
+    This is the secret used to sign generated JWT tokens. The image has an
+    insecure development default for backwards compatibility; OpenTAXII logs
+    an ERROR when that default is active. Always provide a long, random value
+    in production, for example one generated with ``openssl rand -hex 32``.
 
 ---------------------
 

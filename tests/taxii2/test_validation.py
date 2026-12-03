@@ -73,13 +73,22 @@ else:
     [
         (None, False, True, "No data"),
         ("", False, True, "No data"),
+        ("[]", False, True, "Envelope must be a JSON object"),
         ("{}", False, True, "No objects"),
+        ('{"objects":"not-a-list"}', False, True, "'objects' must be a list"),
+        (
+            '{"objects":["not-an-object"]}',
+            False,
+            True,
+            "Invalid STIX object at index 0: STIX object must be a JSON object",
+        ),
         ("abcd", False, True, JSON_ERROR_MESSAGE),
         (
             BROKEN_INDICATOR,
             False,
             True,
-            'Invalid stix object: {"type": "indicator", "id": "indicator--c410e480-e42b-47d1-9476-85307c12bcbf"};'
+            "Invalid STIX object at index 0 "
+            "(id=indicator--c410e480-e42b-47d1-9476-85307c12bcbf):"
             " No values for required properties for Indicator: (labels, pattern).",
         ),
         (GOOD_INDICATOR_WITH_CONTEXT, False, False, ""),
@@ -87,7 +96,7 @@ else:
             CUSTOM_TYPE,
             False,
             True,
-            'Invalid stix object: {"type": "mytype"}; Can\'t parse unknown object type'
+            "Invalid STIX object at index 0: Can't parse unknown object type"
             " 'mytype'! For custom types, use the CustomObject decorator.",
         ),
         (
@@ -103,3 +112,23 @@ def test_validate_envelope(json_data, allow_custom, raises, message):
         validate_envelope(json_data, allow_custom)
     if raises:
         assert str(exception.value) == message
+
+
+def test_invalid_object_error_does_not_include_blob():
+    sensitive_value = "do-not-log-me" * 10000
+    envelope = {
+        "objects": [
+            {
+                "type": "indicator",
+                "id": "indicator--c410e480-e42b-47d1-9476-85307c12bcbf",
+                "description": sensitive_value,
+            }
+        ]
+    }
+
+    with pytest.raises(ValidationError) as exception:
+        validate_envelope(envelope)
+
+    message = str(exception.value)
+    assert sensitive_value not in message
+    assert len(message) < 2048

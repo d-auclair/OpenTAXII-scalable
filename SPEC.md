@@ -136,6 +136,12 @@ constructing one envelope-sized string. Response headers and the opening
 envelope bytes are sent before streamed rows are fetched; no padding,
 whitespace keepalives, or non-protocol fields are inserted.
 
+Streaming PostgreSQL sessions preserve any effective database, role, or
+connection-level `idle_in_transaction_session_timeout`. If it is disabled,
+OpenTAXII applies a transaction-local fallback of 300 seconds (configurable as
+`stream_idle_transaction_timeout_seconds`, with `0` disabling the fallback)
+so an abandoned client cannot leave the snapshot transaction open forever.
+
 ## Task Metadata
 
 The durable internal status record contains enough information to identify and

@@ -4,6 +4,7 @@ domain: "localhost:9000"
 
 support_basic_auth: yes
 return_server_error_details: no
+max_content_length: 209715200
 
 auth_api:
   class: opentaxii.auth.sqldb.SQLDatabaseAPI
@@ -49,6 +50,7 @@ taxii2:
       create_tables: yes
       upsert_batch_size: 1000
       delete_batch_size: 400
+      stream_idle_transaction_timeout_seconds: 300
       verify_indexes: yes
       require_indexes: no
   title: "TAXII2 Server"

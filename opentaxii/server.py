@@ -520,11 +520,10 @@ class TAXII2Server(BaseTAXIIServer):
             raise Unauthorized()
 
     def check_content_length(self):
-        if (request.content_length or 0) > self.config["max_content_length"] or len(
-            request.data
-        ) > self.config[
-            "max_content_length"
-        ]:  # untestable with flask
+        # The WSGI input wrapper enforces this limit while the body is read,
+        # including chunked requests with no Content-Length. This header check
+        # lets us reject known oversized requests before reading.
+        if (request.content_length or 0) > self.config["max_content_length"]:
             raise RequestEntityTooLarge()
 
     def check_headers(self, endpoint: Endpoint):

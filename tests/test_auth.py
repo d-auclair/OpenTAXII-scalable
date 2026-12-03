@@ -1,5 +1,6 @@
 import base64
 import json
+from unittest.mock import patch
 
 import pytest
 from libtaxii import messages_10 as tm10
@@ -298,11 +299,16 @@ def test_invalid_basic_auth_request(client, version, https):
     headers[HTTP_AUTHORIZATION] = 'Basic somevalue'
 
     request = as_tm(version).DiscoveryRequest(message_id=MESSAGE_ID)
-    response = client.post(
-        DISCOVERY['address'], data=request.to_xml(), headers=headers, base_url=base_url
-    )
+    with patch("opentaxii.middleware.log.warning") as warning:
+        response = client.post(
+            DISCOVERY['address'],
+            data=request.to_xml(),
+            headers=headers,
+            base_url=base_url,
+        )
 
     assert response.status_code == 200
+    assert "somevalue" not in repr(warning.call_args_list)
     assert is_headers_valid(response.headers, version, https)
 
     message = as_tm(version).get_message_from_xml(response.data)

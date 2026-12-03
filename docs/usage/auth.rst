@@ -64,7 +64,9 @@ The build-in Authentication API implementation uses
 `JWT (JSON Web Token) <https://tools.ietf.org/html/draft-ietf-oauth-json-web-token-32>`_
 to create tokens.
 
-Token TTL is set to 60 minutes by default but can be configured with ``token_ttl_secs`` in ``Auth API`` settings in :ref:`custom configuration <custom-configuration>`.
+Token TTL is set to 3600 seconds by default but can be configured, in seconds,
+with ``token_ttl_secs`` in ``Auth API`` settings in
+:ref:`custom configuration <custom-configuration>`.
 
 Authentication API needs to be able to identify a client based on the token
 (method :py:meth:`opentaxii.auth.api.OpenTAXIIAuthAPI.get_account` of the API). The built-in implementation
@@ -75,4 +77,3 @@ does that by encoding account ID inside the token.
 Continue to :doc:`Public code-level APIs <../references/public_apis>` page for the details about OpenTAXII APIs.
 
 .. vim: set spell spelllang=en:
-

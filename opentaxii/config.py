@@ -44,6 +44,7 @@ class ServerConfig(dict):
         "domain",
         "support_basic_auth",
         "return_server_error_details",
+        "max_content_length",
         "logging",
         "auth_api",
         "taxii1",
