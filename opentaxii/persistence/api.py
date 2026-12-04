@@ -1,7 +1,7 @@
 import datetime
 import uuid
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from opentaxii.taxii2.entities import (
     ApiRoot,
@@ -15,12 +15,18 @@ from opentaxii.taxii2.entities import (
 
 @dataclass
 class STIXObjectStream:
-    """A consistent object iterator and the resources which own its snapshot."""
+    """A consistent object iterator and the resources which own its snapshot.
 
-    objects: Iterable[Dict]
+    ``objects_are_serialized`` is an explicit trust boundary for persistence
+    backends which produce complete JSON object texts themselves. Portable
+    backends leave it disabled and yield dictionaries for the standard encoder.
+    """
+
+    objects: Iterable[Union[Dict, str]]
     date_added_first: Optional[datetime.datetime]
     date_added_last: Optional[datetime.datetime]
     close: Callable[[], None]
+    objects_are_serialized: bool = False
 
 
 class OpenTAXIIPersistenceAPI:

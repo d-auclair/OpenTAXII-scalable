@@ -49,6 +49,29 @@ def test_stream_taxii2_object_envelope_preserves_next_parameter():
     }
 
 
+@pytest.mark.parametrize("chunk_size", [1, 17, 256 * 1024])
+def test_stream_taxii2_object_envelope_accepts_trusted_serialized_objects(
+    chunk_size,
+):
+    objects = [
+        {"id": "indicator--one", "description": 'quoted "value"'},
+        {"id": "indicator--two", "description": "unicode \N{SNOWMAN}"},
+    ]
+    serialized_objects = [json.dumps(obj, ensure_ascii=False) for obj in objects]
+
+    payload = "".join(
+        stream_taxii2_object_envelope(
+            serialized_objects,
+            more=False,
+            chunk_size=chunk_size,
+            objects_are_serialized=True,
+        )
+    )
+
+    assert json.loads(payload) == {"more": False, "objects": objects}
+    assert '"{\\"id\\"' not in payload
+
+
 @pytest.mark.parametrize("chunk_size", [1, 2, 7, 64 * 1024])
 def test_stream_taxii2_object_envelope_closes_empty_envelope(chunk_size):
     payload = "".join(

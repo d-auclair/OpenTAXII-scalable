@@ -786,7 +786,16 @@ class TAXII2Server(BaseTAXIIServer):
                 def _response_chunks():
                     started_at = time.monotonic()
                     chunks_yielded = 0
+                    characters_yielded = 0
+                    objects_yielded = 0
                     completed = False
+
+                    def _counted_objects():
+                        nonlocal objects_yielded
+                        for obj in object_stream.objects:
+                            objects_yielded += 1
+                            yield obj
+
                     log.info(
                         "taxii2.objects.stream_started",
                         stream_id=stream_id,
@@ -795,10 +804,16 @@ class TAXII2Server(BaseTAXIIServer):
                     )
                     try:
                         for chunk in stream_taxii2_object_envelope(
-                            object_stream.objects,
+                            _counted_objects(),
                             more=False,
+                            objects_are_serialized=getattr(
+                                object_stream,
+                                "objects_are_serialized",
+                                False,
+                            ),
                         ):
                             chunks_yielded += 1
+                            characters_yielded += len(chunk)
                             yield chunk
                         completed = True
                         log.info(
@@ -806,7 +821,9 @@ class TAXII2Server(BaseTAXIIServer):
                             stream_id=stream_id,
                             api_root_id=str(api_root_id),
                             collection_id_or_alias=collection_id_or_alias,
+                            objects_yielded=objects_yielded,
                             chunks_yielded=chunks_yielded,
+                            characters_yielded=characters_yielded,
                             elapsed_seconds=round(time.monotonic() - started_at, 3),
                         )
                     except GeneratorExit:
@@ -817,7 +834,9 @@ class TAXII2Server(BaseTAXIIServer):
                             stream_id=stream_id,
                             api_root_id=str(api_root_id),
                             collection_id_or_alias=collection_id_or_alias,
+                            objects_yielded=objects_yielded,
                             chunks_yielded=chunks_yielded,
+                            characters_yielded=characters_yielded,
                             elapsed_seconds=round(time.monotonic() - started_at, 3),
                         )
                         raise
@@ -827,7 +846,9 @@ class TAXII2Server(BaseTAXIIServer):
                             stream_id=stream_id,
                             api_root_id=str(api_root_id),
                             collection_id_or_alias=collection_id_or_alias,
+                            objects_yielded=objects_yielded,
                             chunks_yielded=chunks_yielded,
+                            characters_yielded=characters_yielded,
                             elapsed_seconds=round(time.monotonic() - started_at, 3),
                         )
                         raise

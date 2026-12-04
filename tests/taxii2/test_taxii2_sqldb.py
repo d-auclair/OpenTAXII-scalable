@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+from typing import cast
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -47,7 +48,7 @@ def test_stream_idle_timeout_preserves_existing_setting(taxii2_sqldb_api):
     assert session.execute.call_count == 1
 
 
-def test_stream_idle_timeout_warns_when_existing_setting_is_shorter(
+def test_stream_idle_timeout_raises_existing_setting_to_configured_minimum(
     taxii2_sqldb_api,
 ):
     session = Mock()
@@ -56,17 +57,20 @@ def test_stream_idle_timeout_warns_when_existing_setting_is_shorter(
     with patch("opentaxii.persistence.sqldb.api.log.warning") as warning:
         taxii2_sqldb_api._ensure_postgresql_stream_idle_timeout(session)
 
-    assert session.execute.call_count == 1
+    assert session.execute.call_count == 2
+    assert session.execute.call_args.args[1] == {
+        "timeout": f"{taxii2_sqldb_api.stream_idle_transaction_timeout_seconds}s"
+    }
     warning.assert_called_once_with(
-        "taxii2.stream_idle_transaction_timeout.shorter_than_fallback",
+        "taxii2.stream_idle_transaction_timeout.raised_to_minimum",
         effective_seconds=60,
-        configured_fallback_seconds=(
+        configured_minimum_seconds=(
             taxii2_sqldb_api.stream_idle_transaction_timeout_seconds
         ),
     )
 
 
-def test_stream_idle_timeout_sets_transaction_local_fallback(taxii2_sqldb_api):
+def test_stream_idle_timeout_sets_transaction_local_minimum(taxii2_sqldb_api):
     session = Mock()
     session.execute.return_value.scalar_one_or_none.return_value = "0"
 
@@ -833,8 +837,11 @@ def test_get_objects_stream(taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_obje
         match_version=["all"],
     )
     assert stream is not None
+    assert stream.objects_are_serialized is True
     try:
-        assert list(stream.objects) == [
+        serialized_objects = list(stream.objects)
+        assert all(isinstance(obj, str) for obj in serialized_objects)
+        assert [json.loads(cast(str, obj)) for obj in serialized_objects] == [
             {
                 "id": obj.id,
                 "type": obj.type,

@@ -108,10 +108,13 @@ syntax. Unbounded PostgreSQL reads use a read-only repeatable snapshot and a
 server-side cursor, fetching and encoding small row batches after response
 headers have been sent. Bounded pages and other databases retain the portable
 materialized path. No envelope-sized JSON string is built in memory.
-If PostgreSQL's effective ``idle_in_transaction_session_timeout`` is disabled,
-OpenTAXII applies a transaction-local 900-second fallback to these streaming
-read sessions. Each row is fetched individually by default so large objects
-do not accumulate while the transaction is idle. Configure
+OpenTAXII enforces a transaction-local 900-second minimum for PostgreSQL's
+effective ``idle_in_transaction_session_timeout`` on these streaming read
+sessions. Higher configured values are preserved. PostgreSQL assembles each
+complete object as JSONB text so the application can send it without decoding
+and re-encoding the object graph.
+The HTTP layer coalesces output into 256-KiB chunks. Four rows are fetched at a
+time by default. Configure
 ``stream_idle_transaction_timeout_seconds`` and ``stream_objects_batch_size``
 on the TAXII 2 SQL persistence API to tune these values; set the timeout to
 ``0`` to opt out.

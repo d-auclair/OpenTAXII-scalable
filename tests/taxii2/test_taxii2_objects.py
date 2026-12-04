@@ -1322,6 +1322,44 @@ def test_unbounded_objects_uses_backend_owned_stream(authenticated_client):
     close_stream.assert_called_once()
 
 
+def test_unbounded_objects_uses_backend_serialized_stream(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    close_stream = Mock()
+    expected_objects = [
+        {
+            "id": obj.id,
+            "type": obj.type,
+            "spec_version": obj.spec_version,
+            **obj.serialized_data,
+        }
+        for obj in STIX_OBJECTS[:2]
+    ]
+    object_stream = STIXObjectStream(
+        objects=iter(json.dumps(obj) for obj in expected_objects),
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[1].date_added,
+        close=close_stream,
+        objects_are_serialized=True,
+    )
+    with patch.object(
+        taxii2_server.persistence,
+        "get_objects_stream",
+        return_value=object_stream,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+        )
+
+    assert json.loads(response.data) == {
+        "more": False,
+        "objects": expected_objects,
+    }
+    response.close()
+    close_stream.assert_called_once()
+
+
 def test_unbounded_objects_cleanup_failure_does_not_truncate(authenticated_client):
     taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
     close_stream = Mock(side_effect=RuntimeError("cleanup failed"))

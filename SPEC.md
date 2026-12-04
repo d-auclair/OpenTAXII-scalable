@@ -136,14 +136,20 @@ constructing one envelope-sized string. Response headers and the opening
 envelope bytes are sent before streamed rows are fetched; no padding,
 whitespace keepalives, or non-protocol fields are inserted.
 
-Streaming PostgreSQL sessions preserve any effective database, role, or
-connection-level `idle_in_transaction_session_timeout`. If it is disabled,
-OpenTAXII applies a transaction-local fallback of 900 seconds (configurable as
-`stream_idle_transaction_timeout_seconds`, with `0` disabling the fallback)
-so an abandoned client cannot leave the snapshot transaction open forever.
-The cursor fetches one object per batch by default (configurable as
-`stream_objects_batch_size`) to bound memory and reduce transaction-idle time
-while large objects are transmitted.
+Streaming PostgreSQL sessions enforce a transaction-local minimum of 900
+seconds for `idle_in_transaction_session_timeout` (configurable as
+`stream_idle_transaction_timeout_seconds`, with `0` disabling enforcement).
+Lower effective database, role, or connection values are raised to this
+minimum; higher values are preserved. This prevents an ordinary short idle
+timeout from terminating an active response between cursor fetches while
+still bounding an abandoned snapshot transaction.
+The cursor fetches four objects per batch by default (configurable as
+`stream_objects_batch_size`) to balance cursor round trips against bounded
+memory. PostgreSQL combines the indexed identity columns and stored object
+properties into JSONB text, which the HTTP stream can emit without building a
+second Python object graph or re-encoding it. Portable backends retain the
+standard-library JSON encoder path. The HTTP layer coalesces serialized output
+into 256-KiB chunks to reduce WSGI and proxy write overhead.
 
 ## Task Metadata
 

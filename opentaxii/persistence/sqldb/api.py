@@ -15,7 +15,7 @@ import sqlalchemy
 import structlog
 from sqlalchemy import and_, func, literal, or_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Query, Session, aliased, load_only
 
@@ -49,7 +49,7 @@ log = structlog.getLogger(__name__)
 YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
-DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 1
+DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 4
 DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
@@ -1345,12 +1345,23 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 return STIXObjectStream(iter(()), None, None, _close)
 
             rows, _ = self._filtered_objects_query(ordered=True, **filter_kwargs)
-            rows = rows.with_entities(
+            identity_fields = func.jsonb_build_object(
+                literal("id"),
                 taxii2models.STIXObject.id,
+                literal("type"),
                 taxii2models.STIXObject.type,
+                literal("spec_version"),
                 taxii2models.STIXObject.spec_version,
-                taxii2models.STIXObject.serialized_data,
             )
+            serialized_data = func.coalesce(
+                sqlalchemy.cast(taxii2models.STIXObject.serialized_data, JSONB),
+                sqlalchemy.cast(literal("{}"), JSONB),
+            )
+            serialized_object_expression = sqlalchemy.cast(
+                identity_fields.op("||")(serialized_data),
+                sqlalchemy.Text,
+            ).label("serialized_object")
+            rows = rows.with_entities(serialized_object_expression)
             rows = rows.execution_options(
                 stream_results=True,
                 max_row_buffer=self.stream_objects_batch_size,
@@ -1365,18 +1376,8 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             try:
                 iterator = row_iterator
                 assert iterator is not None
-                for (
-                    object_id,
-                    object_type,
-                    spec_version,
-                    serialized_data,
-                ) in iterator:
-                    yield {
-                        "id": object_id,
-                        "type": object_type,
-                        "spec_version": spec_version,
-                        **serialized_data,
-                    }
+                for (serialized_object,) in iterator:
+                    yield serialized_object
                 completed = True
             finally:
                 # On normal exhaustion the HTTP response owns cleanup through
@@ -1391,10 +1392,11 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             date_added_first=date_added_first,
             date_added_last=date_added_last,
             close=_close,
+            objects_are_serialized=True,
         )
 
     def _ensure_postgresql_stream_idle_timeout(self, session: Session) -> None:
-        """Set a transaction-local safety timeout only when PostgreSQL has none."""
+        """Enforce the configured minimum timeout for a streaming transaction."""
 
         timeout_seconds = self.stream_idle_transaction_timeout_seconds
         if timeout_seconds == 0:
@@ -1410,14 +1412,8 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             log.warning("taxii2.stream_idle_transaction_timeout.unsupported")
             return
         effective_timeout_milliseconds = int(setting)
-        if effective_timeout_milliseconds != 0:
-            effective_timeout_seconds = effective_timeout_milliseconds / 1000
-            if effective_timeout_seconds < timeout_seconds:
-                log.warning(
-                    "taxii2.stream_idle_transaction_timeout.shorter_than_fallback",
-                    effective_seconds=effective_timeout_seconds,
-                    configured_fallback_seconds=timeout_seconds,
-                )
+        effective_timeout_seconds = effective_timeout_milliseconds / 1000
+        if effective_timeout_seconds >= timeout_seconds:
             return
         session.execute(
             sqlalchemy.text(
@@ -1426,10 +1422,17 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             ),
             {"timeout": f"{timeout_seconds}s"},
         )
-        log.info(
-            "taxii2.stream_idle_transaction_timeout.applied",
-            seconds=timeout_seconds,
-        )
+        if effective_timeout_seconds:
+            log.warning(
+                "taxii2.stream_idle_transaction_timeout.raised_to_minimum",
+                effective_seconds=effective_timeout_seconds,
+                configured_minimum_seconds=timeout_seconds,
+            )
+        else:
+            log.info(
+                "taxii2.stream_idle_transaction_timeout.applied",
+                seconds=timeout_seconds,
+            )
 
     def _database_now(self):
         """Return database time normalized to an aware UTC datetime."""

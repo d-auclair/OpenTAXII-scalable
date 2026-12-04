@@ -2,9 +2,11 @@
 
 import json
 import uuid
-from typing import Dict, Iterable, Iterator, Optional
+from typing import Dict, Iterable, Iterator, Optional, Union
 
 from flask import Response, make_response
+
+DEFAULT_STREAM_CHUNK_SIZE = 256 * 1024
 
 
 class UuidJsonEncoder(json.JSONEncoder):
@@ -48,12 +50,17 @@ def _buffer_text_chunks(chunks: Iterable[str], chunk_size: int) -> Iterator[str]
 
 
 def stream_taxii2_object_envelope(
-    objects: Iterable[Dict],
+    objects: Iterable[Union[Dict, str]],
     more: bool,
     next_param: Optional[str] = None,
-    chunk_size: int = 64 * 1024,
+    chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
+    objects_are_serialized: bool = False,
 ) -> Iterator[str]:
-    """Yield one valid TAXII object envelope without buffering its JSON string."""
+    """Yield one valid TAXII object envelope without buffering its JSON string.
+
+    Serialized inputs are trusted, complete JSON object texts supplied by a
+    persistence backend; ordinary callers remain on the dictionary encoder.
+    """
 
     encoder = UuidJsonEncoder()
     # Yield syntax immediately so proxies receive the response before object
@@ -66,7 +73,14 @@ def stream_taxii2_object_envelope(
             if not first:
                 yield ", "
             first = False
-            yield from encoder.iterencode(obj)
+            if objects_are_serialized:
+                if not isinstance(obj, str):
+                    raise TypeError("serialized TAXII stream objects must be strings")
+                yield obj
+            else:
+                if not isinstance(obj, dict):
+                    raise TypeError("TAXII stream objects must be dictionaries")
+                yield from encoder.iterencode(obj)
         yield "]"
         if more:
             yield ', "next": '
