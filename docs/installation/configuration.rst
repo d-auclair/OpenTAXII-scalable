@@ -131,9 +131,10 @@ Properties
             transaction; higher values are preserved. Set to ``0`` to disable
             this minimum.
           - ``stream_objects_batch_size`` — number of PostgreSQL rows fetched
-            at once by an unbounded read stream (default: 300). Increasing this
-            reduces cursor round trips but increases memory use and the time
-            that the transaction can remain idle while rows are transmitted.
+            at once by an unbounded read stream (default: 16384). Increasing
+            this reduces cursor round trips but increases memory use and the
+            time that the transaction can remain idle while rows are
+            transmitted.
 
       - ``max_content_length`` — TAXII 2 request-body limit in bytes. The body
         is rejected while streaming, before JSON parsing. Required field.

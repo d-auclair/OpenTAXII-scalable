@@ -113,11 +113,12 @@ effective ``idle_in_transaction_session_timeout`` on these streaming read
 sessions. Higher configured values are preserved. PostgreSQL assembles each
 complete object as JSONB text so the application can send it without decoding
 and re-encoding the object graph.
-The HTTP layer coalesces output into 256-KiB chunks. Three hundred rows are
-fetched at a time by default. Configure
-``stream_idle_transaction_timeout_seconds`` and ``stream_objects_batch_size``
-on the TAXII 2 SQL persistence API to tune these values; set the timeout to
-``0`` to opt out.
+The HTTP layer coalesces output into 256-KiB chunks. PostgreSQL probes the
+indexed ordering endpoints for the TAXII date headers instead of aggregating
+the complete result. Up to 16384 rows are fetched at a time by default.
+Configure ``stream_idle_transaction_timeout_seconds`` and
+``stream_objects_batch_size`` on the TAXII 2 SQL persistence API to tune these
+values; set the timeout to ``0`` to opt out.
 
 Asynchronous upserts are admitted as opaque, non-empty request bodies. JSON
 decoding and STIX object validation run in the queue worker; the initial

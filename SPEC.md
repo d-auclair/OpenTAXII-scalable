@@ -143,13 +143,15 @@ Lower effective database, role, or connection values are raised to this
 minimum; higher values are preserved. This prevents an ordinary short idle
 timeout from terminating an active response between cursor fetches while
 still bounding an abandoned snapshot transaction.
-The cursor fetches 300 objects per batch by default (configurable as
+The cursor fetches 16384 objects per batch by default (configurable as
 `stream_objects_batch_size`) to balance cursor round trips against bounded
 memory. PostgreSQL combines the indexed identity columns and stored object
 properties into JSONB text, which the HTTP stream can emit without building a
 second Python object graph or re-encoding it. Portable backends retain the
 standard-library JSON encoder path. The HTTP layer coalesces serialized output
 into 256-KiB chunks to reduce WSGI and proxy write overhead.
+The TAXII date-bound headers use first/last probes over the indexed result
+ordering rather than a full aggregate scan.
 
 ## Task Metadata
 

@@ -49,7 +49,7 @@ log = structlog.getLogger(__name__)
 YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
-DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 300
+DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 16384
 DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
@@ -1146,6 +1146,32 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             items = items[:limit]
         return items, more
 
+    @staticmethod
+    def _stream_date_added_bounds(
+        query: Query,
+    ) -> Tuple[Optional[datetime.datetime], Optional[datetime.datetime]]:
+        """Find stream header bounds with indexable endpoint probes."""
+
+        date_added = taxii2models.STIXObject.date_added
+        object_id = taxii2models.STIXObject.id
+        query = query.filter(date_added.isnot(None))
+        first_row = (
+            query.with_entities(date_added)
+            .order_by(None)
+            .order_by(date_added.asc(), object_id.asc())
+            .first()
+        )
+        if first_row is None:
+            return None, None
+        last_row = (
+            query.with_entities(date_added)
+            .order_by(None)
+            .order_by(date_added.desc(), object_id.desc())
+            .first()
+        )
+        assert last_row is not None
+        return first_row[0], last_row[0]
+
     def _filtered_objects_query(
         self,
         collection_id: uuid.UUID,
@@ -1336,10 +1362,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             bounds_query, _ = self._filtered_objects_query(
                 ordered=False, **filter_kwargs
             )
-            date_added_first, date_added_last = bounds_query.with_entities(
-                func.min(taxii2models.STIXObject.date_added),
-                func.max(taxii2models.STIXObject.date_added),
-            ).one()
+            date_added_first, date_added_last = self._stream_date_added_bounds(
+                bounds_query
+            )
             if date_added_first is None:
                 _close()
                 return STIXObjectStream(iter(()), None, None, _close)

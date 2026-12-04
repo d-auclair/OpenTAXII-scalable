@@ -95,7 +95,7 @@ DEFAULT_TAXII2_VALUES = {
             "delete_batch_size": 400,
             "require_indexes": False,
             "stream_idle_transaction_timeout_seconds": 900,
-            "stream_objects_batch_size": 300,
+            "stream_objects_batch_size": 16384,
             "upsert_batch_size": 1000,
             "verify_indexes": True,
         },

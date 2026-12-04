@@ -856,6 +856,31 @@ def test_get_objects_stream(taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_obje
         stream.close()
 
 
+def test_stream_date_added_bounds_use_filtered_ordering(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI,
+    db_stix_objects,
+):
+    query, _ = taxii2_sqldb_api._filtered_objects_query(
+        collection_id=COLLECTIONS[5].id,
+        added_after=NOW,
+        match_version=["all"],
+        ordered=False,
+    )
+
+    assert taxii2_sqldb_api._stream_date_added_bounds(query) == (
+        NOW + datetime.timedelta(seconds=2),
+        NOW + datetime.timedelta(seconds=3),
+    )
+
+    empty_query, _ = taxii2_sqldb_api._filtered_objects_query(
+        collection_id=COLLECTIONS[5].id,
+        added_after=NOW + datetime.timedelta(days=1),
+        match_version=["all"],
+        ordered=False,
+    )
+    assert taxii2_sqldb_api._stream_date_added_bounds(empty_query) == (None, None)
+
+
 def test_get_objects_stream_closes_cursor_before_transaction(
     taxii2_sqldb_api: Taxii2SQLDatabaseAPI,
     db_stix_objects,
