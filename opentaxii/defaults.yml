@@ -50,7 +50,7 @@ taxii2:
       create_tables: yes
       upsert_batch_size: 1000
       delete_batch_size: 400
-      stream_objects_batch_size: 4
+      stream_objects_batch_size: 300
       stream_idle_transaction_timeout_seconds: 900
       verify_indexes: yes
       require_indexes: no

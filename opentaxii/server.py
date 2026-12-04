@@ -741,6 +741,7 @@ class TAXII2Server(BaseTAXIIServer):
             return self.objects_delete_handler(api_root_uuid, collection_id_or_alias)
 
     def objects_get_handler(self, api_root_id: uuid.UUID, collection_id_or_alias: str):
+        request_started_at = time.monotonic()
         filter_params = validate_list_filter_params(request.args, self.persistence.api)
         try:
             object_stream = None
@@ -801,6 +802,10 @@ class TAXII2Server(BaseTAXIIServer):
                         stream_id=stream_id,
                         api_root_id=str(api_root_id),
                         collection_id_or_alias=collection_id_or_alias,
+                        setup_elapsed_seconds=round(
+                            started_at - request_started_at,
+                            3,
+                        ),
                     )
                     try:
                         for chunk in stream_taxii2_object_envelope(
@@ -825,6 +830,10 @@ class TAXII2Server(BaseTAXIIServer):
                             chunks_yielded=chunks_yielded,
                             characters_yielded=characters_yielded,
                             elapsed_seconds=round(time.monotonic() - started_at, 3),
+                            request_elapsed_seconds=round(
+                                time.monotonic() - request_started_at,
+                                3,
+                            ),
                         )
                     except GeneratorExit:
                         # The WSGI server closes the iterable this way when a
@@ -838,6 +847,10 @@ class TAXII2Server(BaseTAXIIServer):
                             chunks_yielded=chunks_yielded,
                             characters_yielded=characters_yielded,
                             elapsed_seconds=round(time.monotonic() - started_at, 3),
+                            request_elapsed_seconds=round(
+                                time.monotonic() - request_started_at,
+                                3,
+                            ),
                         )
                         raise
                     except Exception:
@@ -850,6 +863,10 @@ class TAXII2Server(BaseTAXIIServer):
                             chunks_yielded=chunks_yielded,
                             characters_yielded=characters_yielded,
                             elapsed_seconds=round(time.monotonic() - started_at, 3),
+                            request_elapsed_seconds=round(
+                                time.monotonic() - request_started_at,
+                                3,
+                            ),
                         )
                         raise
                     finally:

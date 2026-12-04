@@ -143,7 +143,7 @@ Lower effective database, role, or connection values are raised to this
 minimum; higher values are preserved. This prevents an ordinary short idle
 timeout from terminating an active response between cursor fetches while
 still bounding an abandoned snapshot transaction.
-The cursor fetches four objects per batch by default (configurable as
+The cursor fetches 300 objects per batch by default (configurable as
 `stream_objects_batch_size`) to balance cursor round trips against bounded
 memory. PostgreSQL combines the indexed identity columns and stored object
 properties into JSONB text, which the HTTP stream can emit without building a
