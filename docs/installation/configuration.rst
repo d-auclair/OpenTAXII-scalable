@@ -135,6 +135,10 @@ Properties
             this reduces cursor round trips but increases memory use and the
             time that the transaction can remain idle while rows are
             transmitted.
+          - ``page_objects_batch_size`` — maximum PostgreSQL rows fetched at
+            once while assembling a byte-bounded page (default: 50). Lower
+            values limit memory spikes from unusually large objects; higher
+            values reduce cursor round trips for collections of small objects.
           - ``max_page_bytes`` — approximate maximum combined UTF-8 size of
             encoded STIX objects in one objects response (default: 26214400,
             or 25 MiB). The server may return fewer objects than the requested

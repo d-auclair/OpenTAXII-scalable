@@ -155,6 +155,10 @@ properties into JSONB text, which the HTTP stream can emit without building a
 second Python object graph or re-encoding it. Portable backends retain the
 standard-library JSON encoder path. The HTTP layer coalesces serialized output
 into 256-KiB chunks to reduce WSGI and proxy write overhead.
+Byte-bounded pages use a separate fetch batch of 50 rows by default
+(configurable as `page_objects_batch_size`) so unusually large objects cannot
+cause the cursor to retrieve the client's complete count limit before the byte
+budget is evaluated.
 Unlimited PostgreSQL streams use first/last probes over the indexed result
 ordering for TAXII date-bound headers rather than a full aggregate scan.
 

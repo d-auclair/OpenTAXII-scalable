@@ -51,6 +51,7 @@ YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
 DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 16384
+DEFAULT_PAGE_OBJECTS_BATCH_SIZE = 50
 DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
 DEFAULT_MAX_PAGE_BYTES = 25 * 1024 * 1024
 DEFAULT_ASYNC_QUEUE = {
@@ -558,6 +559,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         upsert_batch_size=DEFAULT_UPSERT_BATCH_SIZE,
         delete_batch_size=DEFAULT_DELETE_BATCH_SIZE,
         stream_objects_batch_size=DEFAULT_STREAM_OBJECTS_BATCH_SIZE,
+        page_objects_batch_size=DEFAULT_PAGE_OBJECTS_BATCH_SIZE,
         stream_idle_transaction_timeout_seconds=(
             DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS
         ),
@@ -572,6 +574,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self.upsert_batch_size = max(1, int(upsert_batch_size))
         self.delete_batch_size = max(1, int(delete_batch_size))
         self.stream_objects_batch_size = max(1, int(stream_objects_batch_size))
+        self.page_objects_batch_size = max(1, int(page_objects_batch_size))
         self.stream_idle_transaction_timeout_seconds = max(
             0, int(stream_idle_transaction_timeout_seconds)
         )
@@ -1323,8 +1326,8 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
         query = query.execution_options(
             stream_results=True,
-            max_row_buffer=min(self.stream_objects_batch_size, 1000),
-        ).yield_per(min(self.stream_objects_batch_size, 1000))
+            max_row_buffer=self.page_objects_batch_size,
+        ).yield_per(self.page_objects_batch_size)
         iterator = iter(query)
         try:
             items, more, encoded_bytes, stop_reason, oversized = (
@@ -1559,7 +1562,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 taxii2models.STIXObject.id,
                 self._serialized_object_expression(),
             )
-            batch_size = min(self.stream_objects_batch_size, 1000)
+            batch_size = self.page_objects_batch_size
             rows = rows.execution_options(
                 stream_results=True,
                 max_row_buffer=batch_size,
@@ -1574,14 +1577,38 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 )
             )
         finally:
-            try:
-                if iterator is not None:
-                    self._close_iterator(iterator)
-            finally:
+            if iterator is not None:
                 try:
-                    session.close()
-                finally:
-                    connection.close()
+                    self._close_iterator(iterator)
+                except Exception:
+                    log.exception(
+                        "taxii2.objects.page_cursor_close_failed",
+                        collection_id=str(collection_id),
+                    )
+            try:
+                session.close()
+            except Exception:
+                # The page is read-only and fully materialized before cleanup.
+                # A dead DBAPI connection must not mask a fetch error or discard
+                # a page which was fetched successfully.
+                log.exception(
+                    "taxii2.objects.page_session_close_failed",
+                    collection_id=str(collection_id),
+                )
+                try:
+                    connection.invalidate()
+                except Exception:
+                    log.exception(
+                        "taxii2.objects.page_connection_invalidate_failed",
+                        collection_id=str(collection_id),
+                    )
+            try:
+                connection.close()
+            except Exception:
+                log.exception(
+                    "taxii2.objects.page_connection_close_failed",
+                    collection_id=str(collection_id),
+                )
 
         first = page[0] if page else None
         last = page[-1] if page else None
