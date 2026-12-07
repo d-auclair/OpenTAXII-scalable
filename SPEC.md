@@ -126,15 +126,20 @@ Retry-After: 60
 The retry interval is configurable. Reads and status requests are never
 subject to asynchronous write-queue admission limits.
 
-Unbounded PostgreSQL collection reads use a server-side cursor in a dedicated
-read-only, repeatable-read transaction. Header bounds and streamed rows share
-one database snapshot, while objects are fetched and encoded in small batches
-instead of being materialized as one Python object graph. Other databases and
-bounded pages retain the portable materialized path. The HTTP layer serializes
-both paths as a buffered stream of standard TAXII JSON syntax rather than
-constructing one envelope-sized string. Response headers and the opening
-envelope bytes are sent before streamed rows are fetched; no padding,
-whitespace keepalives, or non-protocol fields are inserted.
+PostgreSQL collection reads use a server-side cursor in a dedicated
+read-only, repeatable-read transaction. PostgreSQL assembles byte-bounded pages
+incrementally from a server-side cursor instead of materializing the client's
+entire requested object count. Other databases use the portable ORM path with
+the same page budget. The HTTP layer serializes both paths as a buffered stream
+of standard TAXII JSON syntax rather than constructing one envelope-sized
+string; no padding, whitespace keepalives, or non-protocol fields are inserted.
+
+Objects pages contain approximately 50 MiB of encoded object data by default
+(configurable as `max_page_bytes`). The requested object count remains an
+upper bound. The server stops before an additional object would exceed the byte
+budget and supplies `more` and `next`; a single oversized object is returned by
+itself so that pagination always advances. Setting the budget to `0` restores
+unlimited PostgreSQL streaming when no object limit is requested.
 
 Streaming PostgreSQL sessions enforce a transaction-local minimum of 900
 seconds for `idle_in_transaction_session_timeout` (configurable as
@@ -150,8 +155,8 @@ properties into JSONB text, which the HTTP stream can emit without building a
 second Python object graph or re-encoding it. Portable backends retain the
 standard-library JSON encoder path. The HTTP layer coalesces serialized output
 into 256-KiB chunks to reduce WSGI and proxy write overhead.
-The TAXII date-bound headers use first/last probes over the indexed result
-ordering rather than a full aggregate scan.
+Unlimited PostgreSQL streams use first/last probes over the indexed result
+ordering for TAXII date-bound headers rather than a full aggregate scan.
 
 ## Task Metadata
 

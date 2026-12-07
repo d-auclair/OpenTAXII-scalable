@@ -744,13 +744,11 @@ class TAXII2Server(BaseTAXIIServer):
         request_started_at = time.monotonic()
         filter_params = validate_list_filter_params(request.args, self.persistence.api)
         try:
-            object_stream = None
-            if filter_params.get("limit") is None:
-                object_stream = self.persistence.get_objects_stream(
-                    api_root_id=api_root_id,
-                    collection_id_or_alias=collection_id_or_alias,
-                    **filter_params,
-                )
+            object_stream = self.persistence.get_objects_stream(
+                api_root_id=api_root_id,
+                collection_id_or_alias=collection_id_or_alias,
+                **filter_params,
+            )
             if object_stream is not None:
                 object_stream_closed = False
                 stream_id = str(uuid.uuid4())
@@ -810,7 +808,8 @@ class TAXII2Server(BaseTAXIIServer):
                     try:
                         for chunk in stream_taxii2_object_envelope(
                             _counted_objects(),
-                            more=False,
+                            more=getattr(object_stream, "more", False),
+                            next_param=getattr(object_stream, "next_param", None),
                             objects_are_serialized=getattr(
                                 object_stream,
                                 "objects_are_serialized",

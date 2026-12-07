@@ -135,6 +135,13 @@ Properties
             this reduces cursor round trips but increases memory use and the
             time that the transaction can remain idle while rows are
             transmitted.
+          - ``max_page_bytes`` — approximate maximum combined UTF-8 size of
+            encoded STIX objects in one objects response (default: 52428800,
+            or 50 MiB). The server may return fewer objects than the requested
+            ``limit`` and supplies ``more`` and ``next`` to continue. A single
+            object larger than the budget is returned by itself so pagination
+            always advances. Set to ``0`` to retain unlimited PostgreSQL
+            streaming when the request omits ``limit``.
 
       - ``max_content_length`` — TAXII 2 request-body limit in bytes. The body
         is rejected while streaming, before JSON parsing. Required field.

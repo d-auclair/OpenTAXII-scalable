@@ -28,6 +28,7 @@ from opentaxii.persistence import (
 from opentaxii.persistence.async_queue import AsyncQueueFull, AsyncQueueLeaseLost
 from opentaxii.persistence.sqldb import taxii2models
 from opentaxii.taxii2 import entities
+from opentaxii.taxii2.http import UuidJsonEncoder
 from opentaxii.taxii2.utils import get_object_version
 from opentaxii.taxii2.validation import validate_envelope
 
@@ -51,6 +52,7 @@ DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
 DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 16384
 DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
+DEFAULT_MAX_PAGE_BYTES = 50 * 1024 * 1024
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
     "workers": 2,
@@ -559,6 +561,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         stream_idle_transaction_timeout_seconds=(
             DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS
         ),
+        max_page_bytes=DEFAULT_MAX_PAGE_BYTES,
         only_keep_latest_version=False,
         async_queue=None,
         verify_indexes=True,
@@ -572,6 +575,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self.stream_idle_transaction_timeout_seconds = max(
             0, int(stream_idle_transaction_timeout_seconds)
         )
+        self.max_page_bytes = max(0, int(max_page_bytes))
         self.only_keep_latest_version = bool(only_keep_latest_version)
         self.async_allow_custom_properties = True
         self.configure_async_queue(async_queue or {})
@@ -1147,6 +1151,64 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         return items, more
 
     @staticmethod
+    def _take_byte_bounded_page(
+        iterator: Iterator,
+        limit: Optional[int],
+        max_page_bytes: int,
+        item_size,
+    ) -> Tuple[List, bool, int, Optional[str], bool]:
+        """Consume one page, retaining a single item which exceeds the budget."""
+
+        items = []
+        encoded_bytes = 0
+        stop_reason = None
+        oversized_object = False
+        more = False
+        for item in iterator:
+            if limit is not None and len(items) >= limit:
+                more = True
+                stop_reason = "objects"
+                break
+
+            size = item_size(item)
+            separator_size = 2 if items else 0
+            if (
+                max_page_bytes
+                and items
+                and encoded_bytes + separator_size + size > max_page_bytes
+            ):
+                more = True
+                stop_reason = "bytes"
+                break
+
+            items.append(item)
+            encoded_bytes += separator_size + size
+            if max_page_bytes and size > max_page_bytes:
+                oversized_object = True
+
+        return items, more, encoded_bytes, stop_reason, oversized_object
+
+    @staticmethod
+    def _object_response_data(obj) -> Dict:
+        return {
+            "id": obj.id,
+            "type": obj.type,
+            "spec_version": obj.spec_version,
+            **(obj.serialized_data or {}),
+        }
+
+    @classmethod
+    def _encoded_object_size(cls, obj) -> int:
+        encoded = json.dumps(cls._object_response_data(obj), cls=UuidJsonEncoder)
+        return len(encoded.encode("utf-8"))
+
+    @staticmethod
+    def _close_iterator(iterator) -> None:
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
+
+    @staticmethod
     def _stream_date_added_bounds(
         query: Query,
     ) -> Tuple[Optional[datetime.datetime], Optional[datetime.datetime]]:
@@ -1259,13 +1321,37 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             match_version=match_version,
             match_spec_version=match_spec_version,
         )
-        items, more = self._materialize_page(query, limit)
+        query = query.execution_options(
+            stream_results=True,
+            max_row_buffer=min(self.stream_objects_batch_size, 1000),
+        ).yield_per(min(self.stream_objects_batch_size, 1000))
+        iterator = iter(query)
+        try:
+            items, more, encoded_bytes, stop_reason, oversized = (
+                self._take_byte_bounded_page(
+                    iterator,
+                    limit,
+                    self.max_page_bytes,
+                    self._encoded_object_size,
+                )
+            )
+        finally:
+            self._close_iterator(iterator)
         if more:
             next_param = self.get_next_param(
                 {"id": items[-1].id, "date_added": items[-1].date_added}
             )
         else:
             next_param = None
+        log.info(
+            "taxii2.objects.page_materialized",
+            objects=len(items),
+            requested_limit=limit,
+            encoded_object_bytes=encoded_bytes,
+            max_page_bytes=self.max_page_bytes,
+            stop_reason=stop_reason,
+            oversized_object=oversized,
+        )
         return (
             [
                 entities.STIXObject(
@@ -1294,10 +1380,22 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
     ) -> Optional[STIXObjectStream]:
-        """Stream an unbounded PostgreSQL result from one repeatable snapshot."""
+        """Build or stream a PostgreSQL result from one repeatable snapshot."""
 
-        if limit is not None or self.db.engine.dialect.name != "postgresql":
+        if self.db.engine.dialect.name != "postgresql":
             return None
+
+        if self.max_page_bytes or limit is not None:
+            return self._get_serialized_object_page(
+                collection_id=collection_id,
+                limit=limit,
+                added_after=added_after,
+                next_kwargs=next_kwargs,
+                match_id=match_id,
+                match_type=match_type,
+                match_version=match_version,
+                match_spec_version=match_spec_version,
+            )
 
         connection = self.db.engine.connect().execution_options(
             isolation_level="REPEATABLE READ"
@@ -1370,22 +1468,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 return STIXObjectStream(iter(()), None, None, _close)
 
             rows, _ = self._filtered_objects_query(ordered=True, **filter_kwargs)
-            identity_fields = func.jsonb_build_object(
-                literal("id"),
-                taxii2models.STIXObject.id,
-                literal("type"),
-                taxii2models.STIXObject.type,
-                literal("spec_version"),
-                taxii2models.STIXObject.spec_version,
-            )
-            serialized_data = func.coalesce(
-                sqlalchemy.cast(taxii2models.STIXObject.serialized_data, JSONB),
-                sqlalchemy.cast(literal("{}"), JSONB),
-            )
-            serialized_object_expression = sqlalchemy.cast(
-                identity_fields.op("||")(serialized_data),
-                sqlalchemy.Text,
-            ).label("serialized_object")
+            serialized_object_expression = self._serialized_object_expression()
             rows = rows.with_entities(serialized_object_expression)
             rows = rows.execution_options(
                 stream_results=True,
@@ -1418,6 +1501,114 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             date_added_last=date_added_last,
             close=_close,
             objects_are_serialized=True,
+        )
+
+    @staticmethod
+    def _serialized_object_expression():
+        identity_fields = func.jsonb_build_object(
+            literal("id"),
+            taxii2models.STIXObject.id,
+            literal("type"),
+            taxii2models.STIXObject.type,
+            literal("spec_version"),
+            taxii2models.STIXObject.spec_version,
+        )
+        serialized_data = func.coalesce(
+            sqlalchemy.cast(taxii2models.STIXObject.serialized_data, JSONB),
+            sqlalchemy.cast(literal("{}"), JSONB),
+        )
+        return sqlalchemy.cast(
+            identity_fields.op("||")(serialized_data),
+            sqlalchemy.Text,
+        ).label("serialized_object")
+
+    def _get_serialized_object_page(
+        self,
+        collection_id: uuid.UUID,
+        limit: Optional[int] = None,
+        added_after: Optional[datetime.datetime] = None,
+        next_kwargs: Optional[Dict] = None,
+        match_id: Optional[List[str]] = None,
+        match_type: Optional[List[str]] = None,
+        match_version: Optional[List[str]] = None,
+        match_spec_version: Optional[List[str]] = None,
+    ) -> STIXObjectStream:
+        """Materialize at most one encoded page without loading later rows."""
+
+        connection = self.db.engine.connect().execution_options(
+            isolation_level="REPEATABLE READ"
+        )
+        session = Session(bind=connection)
+        iterator = None
+        try:
+            session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
+            query, _ = self._filtered_objects_query(
+                collection_id=collection_id,
+                limit=limit,
+                added_after=added_after,
+                next_kwargs=next_kwargs,
+                match_id=match_id,
+                match_type=match_type,
+                match_version=match_version,
+                match_spec_version=match_spec_version,
+                ordered=True,
+                session=session,
+            )
+            rows = query.with_entities(
+                taxii2models.STIXObject.date_added,
+                taxii2models.STIXObject.id,
+                self._serialized_object_expression(),
+            )
+            batch_size = min(self.stream_objects_batch_size, 1000)
+            rows = rows.execution_options(
+                stream_results=True,
+                max_row_buffer=batch_size,
+            ).yield_per(batch_size)
+            iterator = iter(rows)
+            page, more, encoded_bytes, stop_reason, oversized = (
+                self._take_byte_bounded_page(
+                    iterator,
+                    limit,
+                    self.max_page_bytes,
+                    lambda row: len(row[2].encode("utf-8")),
+                )
+            )
+        finally:
+            try:
+                if iterator is not None:
+                    self._close_iterator(iterator)
+            finally:
+                try:
+                    session.close()
+                finally:
+                    connection.close()
+
+        first = page[0] if page else None
+        last = page[-1] if page else None
+        next_param = None
+        if more:
+            assert last is not None
+            next_param = self.get_next_param(
+                {"date_added": last[0], "id": last[1]}
+            )
+        log.info(
+            "taxii2.objects.page_materialized",
+            collection_id=str(collection_id),
+            objects=len(page),
+            requested_limit=limit,
+            encoded_object_bytes=encoded_bytes,
+            max_page_bytes=self.max_page_bytes,
+            stop_reason=stop_reason,
+            oversized_object=oversized,
+        )
+        return STIXObjectStream(
+            objects=(row[2] for row in page),
+            date_added_first=first[0] if first is not None else None,
+            date_added_last=last[0] if last is not None else None,
+            close=lambda: None,
+            objects_are_serialized=True,
+            more=more,
+            next_param=next_param,
         )
 
     def _ensure_postgresql_stream_idle_timeout(self, session: Session) -> None:

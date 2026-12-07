@@ -823,6 +823,64 @@ def test_get_objects(
     )
 
 
+def test_byte_bounded_page_stops_before_exceeding_budget():
+    page, more, encoded_bytes, stop_reason, oversized = (
+        Taxii2SQLDatabaseAPI._take_byte_bounded_page(
+            iter(("aaaa", "bbbb", "cccc")),
+            limit=None,
+            max_page_bytes=10,
+            item_size=len,
+        )
+    )
+
+    assert page == ["aaaa", "bbbb"]
+    assert more is True
+    assert encoded_bytes == 10  # Two objects plus the separating comma and space.
+    assert stop_reason == "bytes"
+    assert oversized is False
+
+
+def test_byte_bounded_page_allows_one_oversized_object():
+    page, more, encoded_bytes, stop_reason, oversized = (
+        Taxii2SQLDatabaseAPI._take_byte_bounded_page(
+            iter(("oversized", "later")),
+            limit=100,
+            max_page_bytes=4,
+            item_size=len,
+        )
+    )
+
+    assert page == ["oversized"]
+    assert more is True
+    assert encoded_bytes == len("oversized")
+    assert stop_reason == "bytes"
+    assert oversized is True
+
+
+def test_get_objects_byte_budget_advances_with_next(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_objects
+):
+    taxii2_sqldb_api.max_page_bytes = 1
+
+    first, more, next_param = taxii2_sqldb_api.get_objects(
+        collection_id=COLLECTIONS[5].id,
+        limit=100,
+    )
+
+    assert len(first) == 1
+    assert more is True
+    assert next_param is not None
+
+    second, _, _ = taxii2_sqldb_api.get_objects(
+        collection_id=COLLECTIONS[5].id,
+        limit=100,
+        next_kwargs=taxii2_sqldb_api.parse_next_param(next_param),
+    )
+
+    assert second
+    assert second[0].id != first[0].id
+
+
 def test_get_objects_stream(taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_objects):
     stream = taxii2_sqldb_api.get_objects_stream(
         collection_id=COLLECTIONS[5].id,

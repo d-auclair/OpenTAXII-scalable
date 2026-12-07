@@ -1360,6 +1360,46 @@ def test_unbounded_objects_uses_backend_serialized_stream(authenticated_client):
     close_stream.assert_called_once()
 
 
+def test_bounded_objects_preserves_backend_pagination(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    expected = {
+        "id": STIX_OBJECTS[0].id,
+        "type": STIX_OBJECTS[0].type,
+        "spec_version": STIX_OBJECTS[0].spec_version,
+        **STIX_OBJECTS[0].serialized_data,
+    }
+    object_stream = STIXObjectStream(
+        objects=iter((json.dumps(expected),)),
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[0].date_added,
+        close=Mock(),
+        objects_are_serialized=True,
+        more=True,
+        next_param="next-page",
+    )
+    with (
+        patch.object(
+            taxii2_server.persistence,
+            "get_objects_stream",
+            return_value=object_stream,
+        ) as get_objects_stream,
+        patch.object(taxii2_server.persistence, "get_objects") as get_objects,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/?limit=100000",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+        )
+
+    assert json.loads(response.data) == {
+        "more": True,
+        "next": "next-page",
+        "objects": [expected],
+    }
+    assert get_objects_stream.call_args.kwargs["limit"] == 100000
+    get_objects.assert_not_called()
+
+
 def test_unbounded_objects_cleanup_failure_does_not_truncate(authenticated_client):
     taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
     close_stream = Mock(side_effect=RuntimeError("cleanup failed"))

@@ -52,6 +52,7 @@ taxii2:
       delete_batch_size: 400
       stream_objects_batch_size: 16384
       stream_idle_transaction_timeout_seconds: 900
+      max_page_bytes: 52428800
       verify_indexes: yes
       require_indexes: no
   title: "TAXII2 Server"

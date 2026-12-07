@@ -93,6 +93,7 @@ DEFAULT_TAXII2_VALUES = {
             "create_tables": True,
             "db_connection": "sqlite:////tmp/data.db",
             "delete_batch_size": 400,
+            "max_page_bytes": 52428800,
             "require_indexes": False,
             "stream_idle_transaction_timeout_seconds": 900,
             "stream_objects_batch_size": 16384,

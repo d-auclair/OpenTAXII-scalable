@@ -20,6 +20,7 @@ class STIXObjectStream:
     ``objects_are_serialized`` is an explicit trust boundary for persistence
     backends which produce complete JSON object texts themselves. Portable
     backends leave it disabled and yield dictionaries for the standard encoder.
+    ``more`` and ``next_param`` carry pagination selected by the backend.
     """
 
     objects: Iterable[Union[Dict, str]]
@@ -27,6 +28,8 @@ class STIXObjectStream:
     date_added_last: Optional[datetime.datetime]
     close: Callable[[], None]
     objects_are_serialized: bool = False
+    more: bool = False
+    next_param: Optional[str] = None
 
 
 class OpenTAXIIPersistenceAPI:
