@@ -134,7 +134,7 @@ the same page budget. The HTTP layer serializes both paths as a buffered stream
 of standard TAXII JSON syntax rather than constructing one envelope-sized
 string; no padding, whitespace keepalives, or non-protocol fields are inserted.
 
-Objects pages contain approximately 50 MiB of encoded object data by default
+Objects pages contain approximately 25 MiB of encoded object data by default
 (configurable as `max_page_bytes`). The requested object count remains an
 upper bound. The server stops before an additional object would exceed the byte
 budget and supplies `more` and `next`; a single oversized object is returned by

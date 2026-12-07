@@ -136,8 +136,8 @@ Properties
             time that the transaction can remain idle while rows are
             transmitted.
           - ``max_page_bytes`` — approximate maximum combined UTF-8 size of
-            encoded STIX objects in one objects response (default: 52428800,
-            or 50 MiB). The server may return fewer objects than the requested
+            encoded STIX objects in one objects response (default: 26214400,
+            or 25 MiB). The server may return fewer objects than the requested
             ``limit`` and supplies ``more`` and ``next`` to continue. A single
             object larger than the budget is returned by itself so pagination
             always advances. Set to ``0`` to retain unlimited PostgreSQL
