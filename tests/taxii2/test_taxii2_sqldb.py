@@ -857,6 +857,23 @@ def test_byte_bounded_page_allows_one_oversized_object():
     assert oversized is True
 
 
+def test_serialized_object_text_combines_identity_without_reencoding_payload():
+    serialized = Taxii2SQLDatabaseAPI._serialized_object_text(
+        "indicator--one",
+        "indicator",
+        "2.1",
+        '{"description": "large \\u2603", "labels": ["one", "two"]}',
+    )
+
+    assert json.loads(serialized) == {
+        "id": "indicator--one",
+        "type": "indicator",
+        "spec_version": "2.1",
+        "description": "large ☃",
+        "labels": ["one", "two"],
+    }
+
+
 def test_get_objects_byte_budget_advances_with_next(
     taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_objects
 ):

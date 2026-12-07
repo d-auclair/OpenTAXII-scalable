@@ -15,7 +15,7 @@ import sqlalchemy
 import structlog
 from sqlalchemy import and_, func, literal, or_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Query, Session, aliased, load_only
 
@@ -51,7 +51,7 @@ YIELD_PER_SIZE = 100
 DEFAULT_UPSERT_BATCH_SIZE = 1000
 DEFAULT_DELETE_BATCH_SIZE = 400
 DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 16384
-DEFAULT_PAGE_OBJECTS_BATCH_SIZE = 50
+DEFAULT_PAGE_OBJECTS_BATCH_SIZE = 10
 DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
 DEFAULT_MAX_PAGE_BYTES = 25 * 1024 * 1024
 DEFAULT_ASYNC_QUEUE = {
@@ -1471,8 +1471,14 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 return STIXObjectStream(iter(()), None, None, _close)
 
             rows, _ = self._filtered_objects_query(ordered=True, **filter_kwargs)
-            serialized_object_expression = self._serialized_object_expression()
-            rows = rows.with_entities(serialized_object_expression)
+            rows = rows.with_entities(
+                taxii2models.STIXObject.id,
+                taxii2models.STIXObject.type,
+                taxii2models.STIXObject.spec_version,
+                sqlalchemy.cast(
+                    taxii2models.STIXObject.serialized_data, sqlalchemy.Text
+                ),
+            )
             rows = rows.execution_options(
                 stream_results=True,
                 max_row_buffer=self.stream_objects_batch_size,
@@ -1487,8 +1493,18 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             try:
                 iterator = row_iterator
                 assert iterator is not None
-                for (serialized_object,) in iterator:
-                    yield serialized_object
+                for (
+                    object_id,
+                    object_type,
+                    spec_version,
+                    serialized_data,
+                ) in iterator:
+                    yield self._serialized_object_text(
+                        object_id,
+                        object_type,
+                        spec_version,
+                        serialized_data,
+                    )
                 completed = True
             finally:
                 # On normal exhaustion the HTTP response owns cleanup through
@@ -1507,23 +1523,29 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
 
     @staticmethod
-    def _serialized_object_expression():
-        identity_fields = func.jsonb_build_object(
-            literal("id"),
-            taxii2models.STIXObject.id,
-            literal("type"),
-            taxii2models.STIXObject.type,
-            literal("spec_version"),
-            taxii2models.STIXObject.spec_version,
+    def _serialized_object_text(
+        object_id: str,
+        object_type: str,
+        spec_version: str,
+        serialized_data: Optional[str],
+    ) -> str:
+        """Combine identity fields with stored JSON without a JSONB round trip."""
+
+        identity = json.dumps(
+            {
+                "id": object_id,
+                "type": object_type,
+                "spec_version": spec_version,
+            },
+            cls=UuidJsonEncoder,
         )
-        serialized_data = func.coalesce(
-            sqlalchemy.cast(taxii2models.STIXObject.serialized_data, JSONB),
-            sqlalchemy.cast(literal("{}"), JSONB),
-        )
-        return sqlalchemy.cast(
-            identity_fields.op("||")(serialized_data),
-            sqlalchemy.Text,
-        ).label("serialized_object")
+        properties = (serialized_data or "{}").strip()
+        if not properties.startswith("{") or not properties.endswith("}"):
+            raise ValueError("stored STIX serialized_data must be a JSON object")
+        property_body = properties[1:-1].strip()
+        if not property_body:
+            return identity
+        return identity[:-1] + ", " + property_body + "}"
 
     def _get_serialized_object_page(
         self,
@@ -1560,7 +1582,11 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             rows = query.with_entities(
                 taxii2models.STIXObject.date_added,
                 taxii2models.STIXObject.id,
-                self._serialized_object_expression(),
+                taxii2models.STIXObject.type,
+                taxii2models.STIXObject.spec_version,
+                sqlalchemy.cast(
+                    taxii2models.STIXObject.serialized_data, sqlalchemy.Text
+                ),
             )
             batch_size = self.page_objects_batch_size
             rows = rows.execution_options(
@@ -1568,9 +1594,17 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 max_row_buffer=batch_size,
             ).yield_per(batch_size)
             iterator = iter(rows)
+            serialized_rows = (
+                (
+                    row[0],
+                    row[1],
+                    self._serialized_object_text(row[1], row[2], row[3], row[4]),
+                )
+                for row in iterator
+            )
             page, more, encoded_bytes, stop_reason, oversized = (
                 self._take_byte_bounded_page(
-                    iterator,
+                    serialized_rows,
                     limit,
                     self.max_page_bytes,
                     lambda row: len(row[2].encode("utf-8")),
