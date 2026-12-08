@@ -1052,10 +1052,13 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
     ) -> Query:
         if next_kwargs is not None:
             query = query.filter(
-                (taxii2models.STIXObject.date_added > next_kwargs["date_added"])
-                | (
-                    (taxii2models.STIXObject.date_added == next_kwargs["date_added"])
-                    & (taxii2models.STIXObject.id > next_kwargs["id"])
+                sqlalchemy.tuple_(
+                    taxii2models.STIXObject.date_added,
+                    taxii2models.STIXObject.id,
+                )
+                > sqlalchemy.tuple_(
+                    next_kwargs["date_added"],
+                    next_kwargs["id"],
                 )
             )
         return query
@@ -1092,13 +1095,15 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
 
                 min_versions_subq = (
                     sqlalchemy.select(
-                        func.min(VersionSTIXObject.version).label("min_version"),
+                        VersionSTIXObject.version,
                     )
                     .where(  # type: ignore[call-arg]
                         VersionSTIXObject.collection_id == collection_id,
                         VersionSTIXObject.id == taxii2models.STIXObject.id,
+                        VersionSTIXObject.version.isnot(None),
                     )
-                    .group_by(VersionSTIXObject.id)
+                    .order_by(VersionSTIXObject.version.asc())
+                    .limit(1)
                     .scalar_subquery()  # type: ignore[attr-defined]
                     .correlate(taxii2models.STIXObject)
                 )
@@ -1110,13 +1115,15 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
 
                 max_versions_subq = (
                     sqlalchemy.select(
-                        func.max(VersionSTIXObject.version).label("max_version")
+                        VersionSTIXObject.version,
                     )
                     .where(  # type: ignore[call-arg]
                         VersionSTIXObject.collection_id == collection_id,
                         VersionSTIXObject.id == taxii2models.STIXObject.id,
+                        VersionSTIXObject.version.isnot(None),
                     )
-                    .group_by(VersionSTIXObject.id)
+                    .order_by(VersionSTIXObject.version.desc())
+                    .limit(1)
                     .scalar_subquery()  # type: ignore[attr-defined]
                     .correlate(taxii2models.STIXObject)
                 )

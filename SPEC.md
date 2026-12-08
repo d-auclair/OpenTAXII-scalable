@@ -148,6 +148,12 @@ budget and supplies `more` and `next`; a single oversized object is returned by
 itself so that pagination always advances. Setting the budget to `0` restores
 unlimited PostgreSQL streaming when no object limit is requested.
 
+The default latest-version filter probes the first or last entry in the unique
+``(collection_id, id, version)`` index. It does not aggregate every stored
+version for each candidate object. Pagination cursors use a row-value
+comparison on ``(date_added, id)`` so the collection ordering index can serve
+the resume boundary directly.
+
 PostgreSQL object-read sessions enforce a transaction-local minimum of 900
 seconds for `idle_in_transaction_session_timeout` (configurable as
 `stream_idle_transaction_timeout_seconds`, with `0` disabling enforcement).

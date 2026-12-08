@@ -134,6 +134,13 @@ at approximately 25 MiB of encoded STIX data by default, independently of the
 client's object-count limit. Configure ``max_page_bytes`` to change that
 budget, or set it to ``0`` to disable byte-based pagination.
 
+The supplied Gunicorn configuration logs ``gunicorn.worker_abort`` when the
+master terminates a worker, including the effective timeout. An interrupted
+object response also logs ``taxii2.objects.stream_terminated`` when the worker
+has enough time to report the process-level exception. Check the actual
+Gunicorn command line in production: an explicit ``--timeout`` overrides the
+600-second value in the supplied container command.
+
 Asynchronous upserts are admitted as opaque, non-empty request bodies. JSON
 decoding and STIX object validation run in the queue worker; the initial
 pending status therefore reports zero counts until processing begins. Workers

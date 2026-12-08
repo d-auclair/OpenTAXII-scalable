@@ -48,6 +48,47 @@ def test_stream_idle_timeout_preserves_existing_setting(taxii2_sqldb_api):
     assert session.execute.call_count == 1
 
 
+@pytest.mark.parametrize(
+    ("match_version", "alias", "direction"),
+    [
+        (["first"], "oso_min", "ASC"),
+        (["last"], "oso_max", "DESC"),
+    ],
+)
+def test_version_extrema_use_single_index_endpoint_probe(
+    taxii2_sqldb_api,
+    match_version,
+    alias,
+    direction,
+):
+    query = taxii2_sqldb_api._objects_query(COLLECTIONS[5].id, ordered=False)
+    query = taxii2_sqldb_api._apply_match_version(
+        query,
+        COLLECTIONS[5].id,
+        match_version,
+    )
+    sql = str(query.statement)
+
+    assert "max(" not in sql.lower()
+    assert "min(" not in sql.lower()
+    assert f"ORDER BY {alias}.version {direction}" in sql
+    assert "LIMIT" in sql
+
+
+def test_next_filter_uses_composite_index_row_comparison(taxii2_sqldb_api):
+    query = taxii2_sqldb_api._objects_query(COLLECTIONS[5].id, ordered=True)
+    query = taxii2_sqldb_api._apply_next_kwargs(
+        query,
+        {
+            "date_added": STIX_OBJECTS[0].date_added,
+            "id": STIX_OBJECTS[0].id,
+        },
+    )
+    sql = str(query.statement)
+
+    assert "date_added, opentaxii_stixobject.id) >" in sql
+
+
 def test_stream_idle_timeout_raises_existing_setting_to_configured_minimum(
     taxii2_sqldb_api,
 ):

@@ -877,6 +877,26 @@ class TAXII2Server(BaseTAXIIServer):
                             ),
                         )
                         raise
+                    except BaseException as exc:
+                        # Gunicorn worker timeouts raise SystemExit rather than
+                        # Exception. Record those process-level terminations
+                        # before the worker exits and loses the stream context.
+                        log.exception(
+                            "taxii2.objects.stream_terminated",
+                            stream_id=stream_id,
+                            api_root_id=str(api_root_id),
+                            collection_id_or_alias=collection_id_or_alias,
+                            termination_type=type(exc).__name__,
+                            objects_yielded=objects_yielded,
+                            chunks_yielded=chunks_yielded,
+                            characters_yielded=characters_yielded,
+                            elapsed_seconds=round(time.monotonic() - started_at, 3),
+                            request_elapsed_seconds=round(
+                                time.monotonic() - request_started_at,
+                                3,
+                            ),
+                        )
+                        raise
                     finally:
                         if not completed:
                             _close_object_stream()

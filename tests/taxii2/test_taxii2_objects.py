@@ -1515,6 +1515,45 @@ def test_unbounded_objects_logs_midstream_failure(authenticated_client):
     )
 
 
+def test_unbounded_objects_logs_process_level_termination(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    close_stream = Mock()
+
+    def terminated_objects():
+        yield {"id": "indicator--one"}
+        raise SystemExit("worker timeout")
+
+    object_stream = STIXObjectStream(
+        objects=terminated_objects(),
+        date_added_first=STIX_OBJECTS[0].date_added,
+        date_added_last=STIX_OBJECTS[0].date_added,
+        close=close_stream,
+    )
+    with (
+        patch.object(
+            taxii2_server.persistence,
+            "get_objects_stream",
+            return_value=object_stream,
+        ),
+        patch("opentaxii.server.log.exception") as log_exception,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+            buffered=False,
+        )
+        with pytest.raises(SystemExit, match="worker timeout"):
+            b"".join(response.response)
+
+    close_stream.assert_called_once()
+    assert any(
+        call.args[0] == "taxii2.objects.stream_terminated"
+        and call.kwargs["termination_type"] == "SystemExit"
+        for call in log_exception.call_args_list
+    )
+
+
 def test_unbounded_objects_logs_abandoned_response(authenticated_client):
     taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
     close_stream = Mock()

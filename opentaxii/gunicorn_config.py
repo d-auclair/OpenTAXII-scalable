@@ -9,3 +9,13 @@ logconfig_dict = {
     "root": {},
     "loggers": {"gunicorn.error": {"level": "INFO", "propagate": True}},
 }
+
+
+def worker_abort(worker):
+    """Expose worker timeouts which can otherwise resemble truncated streams."""
+
+    worker.log.critical(
+        "gunicorn.worker_abort pid=%s timeout_seconds=%s",
+        worker.pid,
+        worker.cfg.timeout,
+    )
