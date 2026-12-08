@@ -770,17 +770,22 @@ class TAXII2Server(BaseTAXIIServer):
                             collection_id_or_alias=collection_id_or_alias,
                         )
 
-                if object_stream.date_added_first is None:
+                if getattr(object_stream, "has_objects", None) is False:
                     _close_object_stream()
                     return make_taxii2_response({})
-                headers = {
-                    "X-TAXII-Date-Added-First": taxii2_datetimeformat(
-                        object_stream.date_added_first
-                    ),
-                    "X-TAXII-Date-Added-Last": taxii2_datetimeformat(
-                        object_stream.date_added_last
-                    ),
-                }
+                headers = {}
+                if (
+                    object_stream.date_added_first is not None
+                    and object_stream.date_added_last is not None
+                ):
+                    headers = {
+                        "X-TAXII-Date-Added-First": taxii2_datetimeformat(
+                            object_stream.date_added_first
+                        ),
+                        "X-TAXII-Date-Added-Last": taxii2_datetimeformat(
+                            object_stream.date_added_last
+                        ),
+                    }
 
                 def _response_chunks():
                     started_at = time.monotonic()
@@ -814,6 +819,10 @@ class TAXII2Server(BaseTAXIIServer):
                                 object_stream,
                                 "objects_are_serialized",
                                 False,
+                            ),
+                            pagination=lambda: (
+                                getattr(object_stream, "more", False),
+                                getattr(object_stream, "next_param", None),
                             ),
                         ):
                             chunks_yielded += 1

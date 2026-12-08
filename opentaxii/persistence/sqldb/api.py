@@ -1479,7 +1479,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             )
             if date_added_first is None:
                 _close()
-                return STIXObjectStream(iter(()), None, None, _close)
+                return STIXObjectStream(
+                    iter(()), None, None, _close, has_objects=False
+                )
 
             rows, _ = self._filtered_objects_query(ordered=True, **filter_kwargs)
             rows = rows.with_entities(
@@ -1531,6 +1533,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             date_added_last=date_added_last,
             close=_close,
             objects_are_serialized=True,
+            has_objects=True,
         )
 
     @staticmethod
@@ -1569,13 +1572,52 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
     ) -> STIXObjectStream:
-        """Materialize at most one encoded page without loading later rows."""
+        """Stream one encoded page while discovering its byte boundary."""
 
         connection = self.db.engine.connect().execution_options(
             isolation_level="REPEATABLE READ"
         )
         session = Session(bind=connection)
-        iterator = None
+        closed = False
+        row_iterator: Optional[Iterator] = None
+
+        def _close():
+            nonlocal closed, row_iterator
+            if closed:
+                return
+            closed = True
+            if row_iterator is not None:
+                try:
+                    self._close_iterator(row_iterator)
+                except Exception:
+                    log.exception(
+                        "taxii2.objects.page_cursor_close_failed",
+                        collection_id=str(collection_id),
+                    )
+                finally:
+                    row_iterator = None
+            try:
+                session.close()
+            except Exception:
+                log.exception(
+                    "taxii2.objects.page_session_close_failed",
+                    collection_id=str(collection_id),
+                )
+                try:
+                    connection.invalidate()
+                except Exception:
+                    log.exception(
+                        "taxii2.objects.page_connection_invalidate_failed",
+                        collection_id=str(collection_id),
+                    )
+            try:
+                connection.close()
+            except Exception:
+                log.exception(
+                    "taxii2.objects.page_connection_close_failed",
+                    collection_id=str(collection_id),
+                )
+
         try:
             session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
             self._ensure_postgresql_stream_idle_timeout(session)
@@ -1605,84 +1647,86 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                 stream_results=True,
                 max_row_buffer=batch_size,
             ).yield_per(batch_size)
-            iterator = iter(rows)
-            serialized_rows = (
-                (
-                    row[0],
-                    row[1],
-                    self._serialized_object_text(row[1], row[2], row[3], row[4]),
-                )
-                for row in iterator
-            )
-            page, more, encoded_bytes, stop_reason, oversized = (
-                self._take_byte_bounded_page(
-                    serialized_rows,
-                    limit,
-                    self.max_page_bytes,
-                    lambda row: len(row[2].encode("utf-8")),
-                )
-            )
-        finally:
-            if iterator is not None:
-                try:
-                    self._close_iterator(iterator)
-                except Exception:
-                    log.exception(
-                        "taxii2.objects.page_cursor_close_failed",
-                        collection_id=str(collection_id),
-                    )
-            try:
-                session.close()
-            except Exception:
-                # The page is read-only and fully materialized before cleanup.
-                # A dead DBAPI connection must not mask a fetch error or discard
-                # a page which was fetched successfully.
-                log.exception(
-                    "taxii2.objects.page_session_close_failed",
-                    collection_id=str(collection_id),
-                )
-                try:
-                    connection.invalidate()
-                except Exception:
-                    log.exception(
-                        "taxii2.objects.page_connection_invalidate_failed",
-                        collection_id=str(collection_id),
-                    )
-            try:
-                connection.close()
-            except Exception:
-                log.exception(
-                    "taxii2.objects.page_connection_close_failed",
-                    collection_id=str(collection_id),
-                )
+        except Exception:
+            _close()
+            raise
 
-        first = page[0] if page else None
-        last = page[-1] if page else None
-        next_param = None
-        if more:
-            assert last is not None
-            next_param = self.get_next_param(
-                {"date_added": last[0], "id": last[1]}
-            )
-        log.info(
-            "taxii2.objects.page_materialized",
-            collection_id=str(collection_id),
-            objects=len(page),
-            requested_limit=limit,
-            encoded_object_bytes=encoded_bytes,
-            max_page_bytes=self.max_page_bytes,
-            stop_reason=stop_reason,
-            oversized_object=oversized,
-        )
-        return STIXObjectStream(
-            objects=(row[2] for row in page),
-            date_added_first=first[0] if first is not None else None,
-            date_added_last=last[0] if last is not None else None,
-            close=lambda: None,
+        stream: Optional[STIXObjectStream] = None
+
+        def _objects():
+            nonlocal row_iterator
+            objects_yielded = 0
+            encoded_bytes = 0
+            stop_reason = None
+            oversized = False
+            more = False
+            first = None
+            last = None
+            try:
+                # Defer query execution and the first cursor fetch until after
+                # the HTTP envelope's opening bytes have been yielded.
+                row_iterator = iter(rows)
+                for row in row_iterator:
+                    if limit is not None and objects_yielded >= limit:
+                        more = True
+                        stop_reason = "objects"
+                        break
+
+                    serialized = self._serialized_object_text(
+                        row[1], row[2], row[3], row[4]
+                    )
+                    size = len(serialized.encode("utf-8"))
+                    separator_size = 2 if objects_yielded else 0
+                    if (
+                        self.max_page_bytes
+                        and objects_yielded
+                        and encoded_bytes + separator_size + size
+                        > self.max_page_bytes
+                    ):
+                        more = True
+                        stop_reason = "bytes"
+                        break
+
+                    if first is None:
+                        first = row
+                    last = row
+                    objects_yielded += 1
+                    encoded_bytes += separator_size + size
+                    if self.max_page_bytes and size > self.max_page_bytes:
+                        oversized = True
+                    yield serialized
+
+                assert stream is not None
+                stream.has_objects = objects_yielded > 0
+                stream.more = more
+                stream.date_added_first = first[0] if first is not None else None
+                stream.date_added_last = last[0] if last is not None else None
+                if more and last is not None:
+                    stream.next_param = self.get_next_param(
+                        {"date_added": last[0], "id": last[1]}
+                    )
+                log.info(
+                    "taxii2.objects.page_streamed",
+                    collection_id=str(collection_id),
+                    objects=objects_yielded,
+                    requested_limit=limit,
+                    encoded_object_bytes=encoded_bytes,
+                    max_page_bytes=self.max_page_bytes,
+                    stop_reason=stop_reason,
+                    oversized_object=oversized,
+                )
+            finally:
+                _close()
+
+        stream = STIXObjectStream(
+            objects=_objects(),
+            date_added_first=None,
+            date_added_last=None,
+            close=_close,
             objects_are_serialized=True,
-            more=more,
-            next_param=next_param,
+            has_objects=None,
         )
+        return stream
 
     def _ensure_postgresql_stream_idle_timeout(self, session: Session) -> None:
         """Enforce the configured minimum timeout for an object-read transaction."""

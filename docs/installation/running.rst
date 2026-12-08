@@ -104,10 +104,11 @@ backends use the portable locking and polling path. Do not start a worker pool
 inside each Gunicorn process.
 
 TAXII collection object responses use HTTP chunked transfer with standard JSON
-syntax. Unbounded PostgreSQL reads use a read-only repeatable snapshot and a
-server-side cursor, fetching and encoding small row batches after response
-headers have been sent. Bounded pages and other databases retain the portable
-materialized path. No envelope-sized JSON string is built in memory.
+syntax. PostgreSQL reads use a read-only repeatable snapshot and a server-side
+cursor. For byte-bounded pages, the JSON envelope is opened before the first
+cursor fetch, and ``more`` and ``next`` are appended after the page boundary is
+known. Other databases retain the portable materialized path. No
+envelope-sized JSON string is built in memory.
 OpenTAXII enforces a transaction-local 900-second minimum for PostgreSQL's
 effective ``idle_in_transaction_session_timeout`` on streaming and
 byte-bounded object-read sessions. Higher configured values are preserved.
@@ -116,9 +117,11 @@ lookup is closed before the dedicated object-read transaction begins.
 PostgreSQL returns stored JSON text alongside the indexed identity fields. The
 application joins those fragments without parsing and rebuilding the object
 graph or making a memory-intensive JSON-to-JSONB round trip.
-The HTTP layer coalesces output into 256-KiB chunks. PostgreSQL probes the
-indexed ordering endpoints for the TAXII date headers instead of aggregating
-the complete result. Up to 16384 rows are fetched at a time by default.
+The HTTP layer coalesces output into 256-KiB chunks. Unbounded PostgreSQL reads
+probe the indexed ordering endpoints for the TAXII date headers instead of
+aggregating the complete result. Lazy byte-bounded responses omit those
+optional headers because their exact bounds are not known until after the HTTP
+headers have been sent. Up to 16384 rows are fetched at a time by default.
 Configure ``stream_idle_transaction_timeout_seconds`` and
 ``stream_objects_batch_size`` on the TAXII 2 SQL persistence API to tune these
 values; set the timeout to ``0`` to opt out. Byte-bounded pages fetch at most

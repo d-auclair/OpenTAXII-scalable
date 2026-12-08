@@ -19,7 +19,7 @@ def test_stream_taxii2_object_envelope_yields_syntax_before_objects():
     chunks = stream_taxii2_object_envelope(objects(), more=False, chunk_size=8)
 
     first = next(chunks)
-    assert first == '{"more": false, "objects": ['
+    assert first == '{"objects": ['
     assert consumed == []
     payload = first + "".join(chunks)
     assert consumed == [True]
@@ -46,6 +46,28 @@ def test_stream_taxii2_object_envelope_preserves_next_parameter():
             {"id": "1", "value": "x" * 20},
         ],
         "next": "next-token",
+    }
+
+
+def test_stream_taxii2_object_envelope_resolves_lazy_pagination_last():
+    pagination = {"more": False, "next": None}
+
+    def objects():
+        yield {"id": "indicator--one"}
+        pagination.update(more=True, next="lazy-next")
+
+    chunks = stream_taxii2_object_envelope(
+        objects(),
+        more=False,
+        pagination=lambda: (pagination["more"], pagination["next"]),
+    )
+    first = next(chunks)
+
+    assert first == '{"objects": ['
+    assert json.loads(first + "".join(chunks)) == {
+        "objects": [{"id": "indicator--one"}],
+        "more": True,
+        "next": "lazy-next",
     }
 
 
@@ -78,8 +100,8 @@ def test_stream_taxii2_object_envelope_closes_empty_envelope(chunk_size):
         stream_taxii2_object_envelope(iter(()), more=False, chunk_size=chunk_size)
     )
 
-    assert payload == '{"more": false, "objects": []}'
-    assert payload.endswith("]}")
+    assert payload == '{"objects": [], "more": false}'
+    assert payload.endswith("}")
     assert json.loads(payload) == {"more": False, "objects": []}
 
 
@@ -101,7 +123,7 @@ def test_streaming_response_closes_large_json_envelope(chunk_size):
     )
 
     payload = b"".join(response.iter_encoded())
-    assert payload.endswith(b"]}")
+    assert payload.endswith(b"}")
     assert json.loads(payload) == expected
 
 
@@ -118,7 +140,7 @@ def test_streaming_response_finishes_envelope_before_close_callback():
     response.call_on_close(lambda: events.append("response-closed"))
 
     payload = b"".join(response.iter_encoded())
-    assert payload.endswith(b"]}")
+    assert payload.endswith(b"}")
     assert json.loads(payload)["objects"] == [{"id": "indicator--one"}]
     assert events == ["objects-exhausted"]
 

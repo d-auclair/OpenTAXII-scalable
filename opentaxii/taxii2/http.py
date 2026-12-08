@@ -2,7 +2,7 @@
 
 import json
 import uuid
-from typing import Dict, Iterable, Iterator, Optional, Union
+from typing import Callable, Dict, Iterable, Iterator, Optional, Tuple, Union
 
 from flask import Response, make_response
 
@@ -55,6 +55,7 @@ def stream_taxii2_object_envelope(
     next_param: Optional[str] = None,
     chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
     objects_are_serialized: bool = False,
+    pagination: Optional[Callable[[], Tuple[bool, Optional[str]]]] = None,
 ) -> Iterator[str]:
     """Yield one valid TAXII object envelope without buffering its JSON string.
 
@@ -65,7 +66,9 @@ def stream_taxii2_object_envelope(
     encoder = UuidJsonEncoder()
     # Yield syntax immediately so proxies receive the response before object
     # serialization begins. Every emitted byte remains part of the JSON body.
-    yield '{"more": ' + encoder.encode(bool(more)) + ', "objects": ['
+    # The objects field comes first so a lazy backend can begin the response
+    # before it knows the byte-bounded page's final pagination state.
+    yield '{"objects": ['
 
     def _object_chunks() -> Iterator[str]:
         first = True
@@ -81,10 +84,13 @@ def stream_taxii2_object_envelope(
                 if not isinstance(obj, dict):
                     raise TypeError("TAXII stream objects must be dictionaries")
                 yield from encoder.iterencode(obj)
-        yield "]"
-        if more:
+        resolved_more, resolved_next = (
+            pagination() if pagination is not None else (more, next_param)
+        )
+        yield '], "more": ' + encoder.encode(bool(resolved_more))
+        if resolved_more:
             yield ', "next": '
-            yield from encoder.iterencode(next_param)
+            yield from encoder.iterencode(resolved_next)
         yield "}"
 
     yield from _buffer_text_chunks(_object_chunks(), max(1, int(chunk_size)))

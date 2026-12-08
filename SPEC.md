@@ -129,10 +129,15 @@ subject to asynchronous write-queue admission limits.
 PostgreSQL collection reads use a server-side cursor in a dedicated
 read-only, repeatable-read transaction. PostgreSQL assembles byte-bounded pages
 incrementally from a server-side cursor instead of materializing the client's
-entire requested object count. Other databases use the portable ORM path with
-the same page budget. The HTTP layer serializes both paths as a buffered stream
-of standard TAXII JSON syntax rather than constructing one envelope-sized
-string; no padding, whitespace keepalives, or non-protocol fields are inserted.
+entire requested object count. The HTTP response opens the standard JSON
+envelope before the first cursor fetch; after the objects determine the page
+boundary, the server appends the standard `more` and `next` members. Other
+databases use the portable ORM path with the same page budget. The HTTP layer
+serializes both paths as a buffered stream rather than constructing one
+envelope-sized string; no padding, whitespace keepalives, or non-protocol
+fields are inserted. Lazy byte-bounded responses omit the optional TAXII date
+headers because their exact values are not available before response headers
+are committed.
 
 Objects pages contain approximately 25 MiB of encoded object data by default
 (configurable as `max_page_bytes`). The requested object count remains an

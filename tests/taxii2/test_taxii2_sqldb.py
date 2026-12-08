@@ -83,12 +83,19 @@ def test_stream_idle_timeout_sets_transaction_local_minimum(taxii2_sqldb_api):
 
 
 def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
+    events = []
+
+    class LazyRows:
+        def __iter__(self):
+            events.append("rows-iterated")
+            return iter(())
+
     connection_factory = Mock()
     connection = connection_factory.execution_options.return_value
     session = Mock()
     query = Mock()
     rows = query.with_entities.return_value.execution_options.return_value
-    rows.yield_per.return_value = []
+    rows.yield_per.return_value = LazyRows()
 
     with (
         patch.object(
@@ -112,7 +119,12 @@ def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
         )
 
     ensure_timeout.assert_called_once_with(session)
+    session.close.assert_not_called()
+    assert events == []
     assert list(page.objects) == []
+    assert events == ["rows-iterated"]
+    session.close.assert_called_once_with()
+    assert page.has_objects is False
 
 
 def test_object_stream_closes_preliminary_request_transaction(taxii2_sqldb_api):

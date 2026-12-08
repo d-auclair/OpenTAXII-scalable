@@ -21,6 +21,9 @@ class STIXObjectStream:
     backends which produce complete JSON object texts themselves. Portable
     backends leave it disabled and yield dictionaries for the standard encoder.
     ``more`` and ``next_param`` carry pagination selected by the backend.
+    Lazy streams may update them while ``objects`` is consumed. ``has_objects``
+    is false only when the backend has already proved that the result is empty;
+    ``None`` defers that decision to iteration.
     """
 
     objects: Iterable[Union[Dict, str]]
@@ -30,6 +33,7 @@ class STIXObjectStream:
     objects_are_serialized: bool = False
     more: bool = False
     next_param: Optional[str] = None
+    has_objects: Optional[bool] = None
 
 
 class OpenTAXIIPersistenceAPI:

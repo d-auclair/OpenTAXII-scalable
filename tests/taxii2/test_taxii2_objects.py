@@ -1400,6 +1400,45 @@ def test_bounded_objects_preserves_backend_pagination(authenticated_client):
     get_objects.assert_not_called()
 
 
+def test_bounded_objects_sends_json_before_consuming_lazy_page(authenticated_client):
+    taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
+    events = []
+
+    def objects():
+        events.append("objects")
+        yield json.dumps({"id": "indicator--one"})
+
+    object_stream = STIXObjectStream(
+        objects=objects(),
+        date_added_first=None,
+        date_added_last=None,
+        close=Mock(),
+        objects_are_serialized=True,
+    )
+    with patch.object(
+        taxii2_server.persistence,
+        "get_objects_stream",
+        return_value=object_stream,
+    ):
+        response = authenticated_client.get(
+            f"/taxii2/{API_ROOTS[0].id}/collections/"
+            f"{COLLECTIONS[5].id}/objects/?limit=500",
+            headers={"Accept": "application/taxii+json;version=2.1"},
+            buffered=False,
+        )
+
+    first = next(response.response)
+    assert first == b'{"objects": ['
+    assert events == []
+    payload = first + b"".join(response.response)
+    assert events == ["objects"]
+    assert json.loads(payload) == {
+        "objects": [{"id": "indicator--one"}],
+        "more": False,
+    }
+    response.close()
+
+
 def test_unbounded_objects_cleanup_failure_does_not_truncate(authenticated_client):
     taxii2_server = authenticated_client.application.taxii_server.servers.taxii2
     close_stream = Mock(side_effect=RuntimeError("cleanup failed"))
@@ -1429,7 +1468,7 @@ def test_unbounded_objects_cleanup_failure_does_not_truncate(authenticated_clien
             headers={"Accept": "application/taxii+json;version=2.1"},
         )
 
-        assert response.data.endswith(b"]}")
+        assert response.data.endswith(b"}")
         assert json.loads(response.data) == {"more": False, "objects": [expected]}
         response.close()
 
