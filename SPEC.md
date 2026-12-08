@@ -135,9 +135,11 @@ boundary, the server appends the standard `more` and `next` members. Other
 databases use the portable ORM path with the same page budget. The HTTP layer
 serializes both paths as a buffered stream rather than constructing one
 envelope-sized string; no padding, whitespace keepalives, or non-protocol
-fields are inserted. Lazy byte-bounded responses omit the optional TAXII date
-headers because their exact values are not available before response headers
-are committed.
+fields are inserted. Available JSON data is flushed at least once per second
+while objects are being produced, even when it has not reached the 256 KiB
+size target. Lazy byte-bounded responses omit the optional TAXII date headers
+because their exact values are not available before response headers are
+committed.
 
 Objects pages contain approximately 25 MiB of encoded object data by default
 (configurable as `max_page_bytes`). The requested object count remains an

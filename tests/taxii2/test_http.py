@@ -4,6 +4,7 @@ import uuid
 import pytest
 
 from opentaxii.taxii2.http import (
+    _buffer_text_chunks,
     make_taxii2_streaming_response,
     stream_taxii2_object_envelope,
 )
@@ -69,6 +70,23 @@ def test_stream_taxii2_object_envelope_resolves_lazy_pagination_last():
         "more": True,
         "next": "lazy-next",
     }
+
+
+def test_buffer_text_chunks_flushes_a_slow_small_response(monkeypatch):
+    clock = iter((0.0, 0.2, 1.2, 1.2, 1.3))
+    monkeypatch.setattr(
+        "opentaxii.taxii2.http.time.monotonic", lambda: next(clock)
+    )
+
+    chunks = list(
+        _buffer_text_chunks(
+            ("small", " response", " remainder"),
+            chunk_size=256 * 1024,
+            flush_interval_seconds=1.0,
+        )
+    )
+
+    assert chunks == ["small response", " remainder"]
 
 
 @pytest.mark.parametrize("chunk_size", [1, 17, 256 * 1024])

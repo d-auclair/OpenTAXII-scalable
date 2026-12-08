@@ -117,11 +117,14 @@ lookup is closed before the dedicated object-read transaction begins.
 PostgreSQL returns stored JSON text alongside the indexed identity fields. The
 application joins those fragments without parsing and rebuilding the object
 graph or making a memory-intensive JSON-to-JSONB round trip.
-The HTTP layer coalesces output into 256-KiB chunks. Unbounded PostgreSQL reads
-probe the indexed ordering endpoints for the TAXII date headers instead of
-aggregating the complete result. Lazy byte-bounded responses omit those
-optional headers because their exact bounds are not known until after the HTTP
-headers have been sent. Up to 16384 rows are fetched at a time by default.
+The HTTP layer coalesces output into chunks of up to 256 KiB and also flushes
+available object data approximately once per second. This prevents a slow page
+of small objects from remaining silent merely because it has not filled one
+size-based chunk. Unbounded PostgreSQL reads probe the indexed ordering
+endpoints for the TAXII date headers instead of aggregating the complete
+result. Lazy byte-bounded responses omit those optional headers because their
+exact bounds are not known until after the HTTP headers have been sent. Up to
+16384 rows are fetched at a time by default.
 Configure ``stream_idle_transaction_timeout_seconds`` and
 ``stream_objects_batch_size`` on the TAXII 2 SQL persistence API to tune these
 values; set the timeout to ``0`` to opt out. Byte-bounded pages fetch at most

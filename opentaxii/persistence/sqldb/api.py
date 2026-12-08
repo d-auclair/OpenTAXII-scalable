@@ -1655,6 +1655,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
 
         def _objects():
             nonlocal row_iterator
+            page_started_at = time.monotonic()
             objects_yielded = 0
             encoded_bytes = 0
             stop_reason = None
@@ -1662,6 +1663,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             more = False
             first = None
             last = None
+            first_object_elapsed_seconds = None
             try:
                 # Defer query execution and the first cursor fetch until after
                 # the HTTP envelope's opening bytes have been yielded.
@@ -1689,6 +1691,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
 
                     if first is None:
                         first = row
+                        first_object_elapsed_seconds = round(
+                            time.monotonic() - page_started_at, 3
+                        )
                     last = row
                     objects_yielded += 1
                     encoded_bytes += separator_size + size
@@ -1714,6 +1719,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     max_page_bytes=self.max_page_bytes,
                     stop_reason=stop_reason,
                     oversized_object=oversized,
+                    first_object_elapsed_seconds=first_object_elapsed_seconds,
                 )
             finally:
                 _close()

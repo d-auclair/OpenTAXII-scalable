@@ -1,12 +1,14 @@
 """Taxii2 http helper functions."""
 
 import json
+import time
 import uuid
 from typing import Callable, Dict, Iterable, Iterator, Optional, Tuple, Union
 
 from flask import Response, make_response
 
 DEFAULT_STREAM_CHUNK_SIZE = 256 * 1024
+DEFAULT_STREAM_FLUSH_INTERVAL_SECONDS = 1.0
 
 
 class UuidJsonEncoder(json.JSONEncoder):
@@ -28,11 +30,16 @@ def make_taxii2_response(
     return response
 
 
-def _buffer_text_chunks(chunks: Iterable[str], chunk_size: int) -> Iterator[str]:
-    """Coalesce encoder fragments without constructing the complete document."""
+def _buffer_text_chunks(
+    chunks: Iterable[str],
+    chunk_size: int,
+    flush_interval_seconds: float,
+) -> Iterator[str]:
+    """Coalesce fragments, flushing by size or elapsed production time."""
 
     buffer = []
     buffered_size = 0
+    last_flush = time.monotonic()
     for chunk in chunks:
         offset = 0
         while offset < len(chunk):
@@ -41,10 +48,17 @@ def _buffer_text_chunks(chunks: Iterable[str], chunk_size: int) -> Iterator[str]
             buffer.append(chunk[offset:end])
             buffered_size += end - offset
             offset = end
-            if buffered_size == chunk_size:
+            flush_due = (
+                flush_interval_seconds > 0
+                and time.monotonic() - last_flush >= flush_interval_seconds
+            )
+            if buffered_size == chunk_size or flush_due:
                 yield "".join(buffer)
                 buffer = []
                 buffered_size = 0
+                # Measure production time, not time spent blocked while the
+                # downstream server or client consumes the yielded chunk.
+                last_flush = time.monotonic()
     if buffer:
         yield "".join(buffer)
 
@@ -54,6 +68,7 @@ def stream_taxii2_object_envelope(
     more: bool,
     next_param: Optional[str] = None,
     chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
+    flush_interval_seconds: float = DEFAULT_STREAM_FLUSH_INTERVAL_SECONDS,
     objects_are_serialized: bool = False,
     pagination: Optional[Callable[[], Tuple[bool, Optional[str]]]] = None,
 ) -> Iterator[str]:
@@ -93,7 +108,11 @@ def stream_taxii2_object_envelope(
             yield from encoder.iterencode(resolved_next)
         yield "}"
 
-    yield from _buffer_text_chunks(_object_chunks(), max(1, int(chunk_size)))
+    yield from _buffer_text_chunks(
+        _object_chunks(),
+        max(1, int(chunk_size)),
+        max(0.0, float(flush_interval_seconds)),
+    )
 
 
 def make_taxii2_streaming_response(
