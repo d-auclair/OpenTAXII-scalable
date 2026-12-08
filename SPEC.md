@@ -148,6 +148,9 @@ Lower effective database, role, or connection values are raised to this
 minimum; higher values are preserved. This prevents an ordinary short idle
 timeout from terminating an active stream or byte-bounded page between cursor
 fetches while still bounding an abandoned snapshot transaction.
+The request-scoped transaction used to resolve the collection and permissions
+is closed before the dedicated object-read transaction starts, so it cannot sit
+idle at the database default while a page is assembled or streamed.
 The cursor fetches 16384 objects per batch by default (configurable as
 `stream_objects_batch_size`) to balance cursor round trips against bounded
 memory. PostgreSQL returns the indexed identity columns and stored JSON text;

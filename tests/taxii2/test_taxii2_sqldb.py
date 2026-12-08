@@ -115,6 +115,33 @@ def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
     assert list(page.objects) == []
 
 
+def test_object_stream_closes_preliminary_request_transaction(taxii2_sqldb_api):
+    expected_page = Mock()
+    events = []
+
+    with (
+        patch.object(taxii2_sqldb_api.db.engine.dialect, "name", "postgresql"),
+        patch.object(taxii2_sqldb_api.db.session, "remove") as remove_session,
+        patch.object(
+            taxii2_sqldb_api,
+            "_get_serialized_object_page",
+        ) as get_page,
+    ):
+        remove_session.side_effect = lambda: events.append("remove_session")
+        get_page.side_effect = lambda **kwargs: (
+            events.append("get_page") or expected_page
+        )
+        page = taxii2_sqldb_api.get_objects_stream(
+            collection_id=COLLECTIONS[5].id,
+            limit=500,
+        )
+
+    assert page is expected_page
+    assert events == ["remove_session", "get_page"]
+    remove_session.assert_called_once_with()
+    get_page.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ["db_api_roots"],
     [

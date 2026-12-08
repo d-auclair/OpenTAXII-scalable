@@ -1271,6 +1271,8 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
     ) -> Tuple[List[entities.ManifestRecord], bool]:
+        if self.db.engine.dialect.name == "postgresql":
+            self._ensure_postgresql_stream_idle_timeout(self.db.session)
         query, more = self._filtered_objects_query(
             collection_id=collection_id,
             limit=limit,
@@ -1314,6 +1316,8 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_version: Optional[List[str]] = None,
         match_spec_version: Optional[List[str]] = None,
     ) -> Tuple[List[entities.STIXObject], bool, Optional[str]]:
+        if self.db.engine.dialect.name == "postgresql":
+            self._ensure_postgresql_stream_idle_timeout(self.db.session)
         query, more = self._filtered_objects_query(
             collection_id=collection_id,
             limit=limit,
@@ -1387,6 +1391,13 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
 
         if self.db.engine.dialect.name != "postgresql":
             return None
+
+        # The manager resolves the collection and permissions through the
+        # request-scoped session before calling this method. End that short
+        # transaction before opening the dedicated repeatable-read object
+        # transaction below; otherwise it can remain idle at the database
+        # default timeout while a large page is assembled.
+        self.db.session.remove()
 
         if self.max_page_bytes or limit is not None:
             return self._get_serialized_object_page(
