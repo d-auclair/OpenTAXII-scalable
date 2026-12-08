@@ -125,11 +125,11 @@ Properties
           - ``db_connection`` — the database connetion string
           - ``create_tables`` — boolean, if true, create tables on startup
           - ``stream_idle_transaction_timeout_seconds`` — PostgreSQL-only,
-            transaction-local minimum timeout for an idle unbounded read
+            transaction-local minimum timeout for an idle object-read
             stream (default: 900 seconds). Lower effective database, role, or
-            connection values are raised to this minimum for the streaming
-            transaction; higher values are preserved. Set to ``0`` to disable
-            this minimum.
+            connection values are raised to this minimum for streaming and
+            byte-bounded page transactions; higher values are preserved. Set
+            to ``0`` to disable this minimum.
           - ``stream_objects_batch_size`` — number of PostgreSQL rows fetched
             at once by an unbounded read stream (default: 16384). Increasing
             this reduces cursor round trips but increases memory use and the

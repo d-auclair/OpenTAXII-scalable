@@ -141,13 +141,13 @@ budget and supplies `more` and `next`; a single oversized object is returned by
 itself so that pagination always advances. Setting the budget to `0` restores
 unlimited PostgreSQL streaming when no object limit is requested.
 
-Streaming PostgreSQL sessions enforce a transaction-local minimum of 900
+PostgreSQL object-read sessions enforce a transaction-local minimum of 900
 seconds for `idle_in_transaction_session_timeout` (configurable as
 `stream_idle_transaction_timeout_seconds`, with `0` disabling enforcement).
 Lower effective database, role, or connection values are raised to this
 minimum; higher values are preserved. This prevents an ordinary short idle
-timeout from terminating an active response between cursor fetches while
-still bounding an abandoned snapshot transaction.
+timeout from terminating an active stream or byte-bounded page between cursor
+fetches while still bounding an abandoned snapshot transaction.
 The cursor fetches 16384 objects per batch by default (configurable as
 `stream_objects_batch_size`) to balance cursor round trips against bounded
 memory. PostgreSQL returns the indexed identity columns and stored JSON text;

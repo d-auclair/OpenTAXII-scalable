@@ -109,11 +109,11 @@ server-side cursor, fetching and encoding small row batches after response
 headers have been sent. Bounded pages and other databases retain the portable
 materialized path. No envelope-sized JSON string is built in memory.
 OpenTAXII enforces a transaction-local 900-second minimum for PostgreSQL's
-effective ``idle_in_transaction_session_timeout`` on these streaming read
-sessions. Higher configured values are preserved. PostgreSQL returns stored
-JSON text alongside the indexed identity fields. The application joins those
-fragments without parsing and rebuilding the object graph or making a
-memory-intensive JSON-to-JSONB round trip.
+effective ``idle_in_transaction_session_timeout`` on streaming and
+byte-bounded object-read sessions. Higher configured values are preserved.
+PostgreSQL returns stored JSON text alongside the indexed identity fields. The
+application joins those fragments without parsing and rebuilding the object
+graph or making a memory-intensive JSON-to-JSONB round trip.
 The HTTP layer coalesces output into 256-KiB chunks. PostgreSQL probes the
 indexed ordering endpoints for the TAXII date headers instead of aggregating
 the complete result. Up to 16384 rows are fetched at a time by default.

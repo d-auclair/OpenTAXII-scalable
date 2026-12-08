@@ -1567,6 +1567,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         iterator = None
         try:
             session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
+            self._ensure_postgresql_stream_idle_timeout(session)
             query, _ = self._filtered_objects_query(
                 collection_id=collection_id,
                 limit=limit,
@@ -1673,7 +1674,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
 
     def _ensure_postgresql_stream_idle_timeout(self, session: Session) -> None:
-        """Enforce the configured minimum timeout for a streaming transaction."""
+        """Enforce the configured minimum timeout for an object-read transaction."""
 
         timeout_seconds = self.stream_idle_transaction_timeout_seconds
         if timeout_seconds == 0:

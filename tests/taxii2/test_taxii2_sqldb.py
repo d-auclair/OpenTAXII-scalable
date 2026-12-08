@@ -82,6 +82,39 @@ def test_stream_idle_timeout_sets_transaction_local_minimum(taxii2_sqldb_api):
     }
 
 
+def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
+    connection_factory = Mock()
+    connection = connection_factory.execution_options.return_value
+    session = Mock()
+    query = Mock()
+    rows = query.with_entities.return_value.execution_options.return_value
+    rows.yield_per.return_value = []
+
+    with (
+        patch.object(
+            taxii2_sqldb_api.db.engine,
+            "connect",
+            return_value=connection_factory,
+        ),
+        patch("opentaxii.persistence.sqldb.api.Session", return_value=session),
+        patch.object(
+            taxii2_sqldb_api,
+            "_filtered_objects_query",
+            return_value=(query, None),
+        ),
+        patch.object(
+            taxii2_sqldb_api, "_ensure_postgresql_stream_idle_timeout"
+        ) as ensure_timeout,
+    ):
+        page = taxii2_sqldb_api._get_serialized_object_page(
+            collection_id=COLLECTIONS[5].id,
+            limit=500,
+        )
+
+    ensure_timeout.assert_called_once_with(session)
+    assert list(page.objects) == []
+
+
 @pytest.mark.parametrize(
     ["db_api_roots"],
     [
