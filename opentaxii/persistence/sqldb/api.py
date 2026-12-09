@@ -1586,23 +1586,12 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
         session = Session(bind=connection)
         closed = False
-        row_iterator: Optional[Iterator] = None
 
         def _close():
-            nonlocal closed, row_iterator
+            nonlocal closed
             if closed:
                 return
             closed = True
-            if row_iterator is not None:
-                try:
-                    self._close_iterator(row_iterator)
-                except Exception:
-                    log.exception(
-                        "taxii2.objects.page_cursor_close_failed",
-                        collection_id=str(collection_id),
-                    )
-                finally:
-                    row_iterator = None
             try:
                 session.close()
             except Exception:
@@ -1628,32 +1617,6 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         try:
             session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
             self._ensure_postgresql_stream_idle_timeout(session)
-            query, _ = self._filtered_objects_query(
-                collection_id=collection_id,
-                limit=limit,
-                added_after=added_after,
-                next_kwargs=next_kwargs,
-                match_id=match_id,
-                match_type=match_type,
-                match_version=match_version,
-                match_spec_version=match_spec_version,
-                ordered=True,
-                session=session,
-            )
-            rows = query.with_entities(
-                taxii2models.STIXObject.date_added,
-                taxii2models.STIXObject.id,
-                taxii2models.STIXObject.type,
-                taxii2models.STIXObject.spec_version,
-                sqlalchemy.cast(
-                    taxii2models.STIXObject.serialized_data, sqlalchemy.Text
-                ),
-            )
-            batch_size = self.page_objects_batch_size
-            rows = rows.execution_options(
-                stream_results=True,
-                max_row_buffer=batch_size,
-            ).yield_per(batch_size)
         except Exception:
             _close()
             raise
@@ -1661,7 +1624,6 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         stream: Optional[STIXObjectStream] = None
 
         def _objects():
-            nonlocal row_iterator
             page_started_at = time.monotonic()
             objects_yielded = 0
             encoded_bytes = 0
@@ -1671,42 +1633,112 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             first = None
             last = None
             first_object_elapsed_seconds = None
+            database_batches = 0
+            slowest_database_batch_seconds = 0.0
+            current_next_kwargs = next_kwargs
             try:
-                # Defer query execution and the first cursor fetch until after
-                # the HTTP envelope's opening bytes have been yielded.
-                row_iterator = iter(rows)
-                for row in row_iterator:
-                    if limit is not None and objects_yielded >= limit:
-                        more = True
-                        stop_reason = "objects"
-                        break
-
-                    serialized = self._serialized_object_text(
-                        row[1], row[2], row[3], row[4]
+                while True:
+                    remaining = (
+                        limit - objects_yielded if limit is not None else None
                     )
-                    size = len(serialized.encode("utf-8"))
-                    separator_size = 2 if objects_yielded else 0
-                    if (
-                        self.max_page_bytes
-                        and objects_yielded
-                        and encoded_bytes + separator_size + size
-                        > self.max_page_bytes
-                    ):
-                        more = True
-                        stop_reason = "bytes"
+                    if remaining is not None and remaining <= 0:
+                        break
+                    fetch_count = self.page_objects_batch_size
+                    if remaining is not None:
+                        fetch_count = min(fetch_count, remaining)
+
+                    # A small SQL LIMIT changes PostgreSQL's planning target,
+                    # preventing a 500-object page from becoming one blocking
+                    # operation. The strict keyset cursor advances each batch
+                    # within this same repeatable-read snapshot.
+                    batch_started_at = time.monotonic()
+                    query, _ = self._filtered_objects_query(
+                        collection_id=collection_id,
+                        limit=fetch_count,
+                        added_after=added_after,
+                        next_kwargs=current_next_kwargs,
+                        match_id=match_id,
+                        match_type=match_type,
+                        match_version=match_version,
+                        match_spec_version=match_spec_version,
+                        ordered=True,
+                        session=session,
+                    )
+                    rows = query.with_entities(
+                        taxii2models.STIXObject.date_added,
+                        taxii2models.STIXObject.id,
+                        taxii2models.STIXObject.type,
+                        taxii2models.STIXObject.spec_version,
+                        sqlalchemy.cast(
+                            taxii2models.STIXObject.serialized_data,
+                            sqlalchemy.Text,
+                        )
+                    ).all()
+                    database_batches += 1
+                    batch_elapsed = time.monotonic() - batch_started_at
+                    slowest_database_batch_seconds = max(
+                        slowest_database_batch_seconds,
+                        batch_elapsed,
+                    )
+                    if database_batches == 1:
+                        log.info(
+                            "taxii2.objects.page_first_batch",
+                            collection_id=str(collection_id),
+                            rows=min(len(rows), fetch_count),
+                            requested_rows=fetch_count,
+                            elapsed_seconds=round(batch_elapsed, 3),
+                        )
+
+                    batch_has_more = len(rows) > fetch_count
+                    batch = rows[:fetch_count]
+                    if not batch:
                         break
 
-                    if first is None:
-                        first = row
-                        first_object_elapsed_seconds = round(
-                            time.monotonic() - page_started_at, 3
+                    stopped_for_bytes = False
+                    for row in batch:
+                        serialized = self._serialized_object_text(
+                            row[1], row[2], row[3], row[4]
                         )
-                    last = row
-                    objects_yielded += 1
-                    encoded_bytes += separator_size + size
-                    if self.max_page_bytes and size > self.max_page_bytes:
-                        oversized = True
-                    yield serialized
+                        size = len(serialized.encode("utf-8"))
+                        separator_size = 2 if objects_yielded else 0
+                        if (
+                            self.max_page_bytes
+                            and objects_yielded
+                            and encoded_bytes + separator_size + size
+                            > self.max_page_bytes
+                        ):
+                            more = True
+                            stop_reason = "bytes"
+                            stopped_for_bytes = True
+                            break
+
+                        if first is None:
+                            first = row
+                            first_object_elapsed_seconds = round(
+                                time.monotonic() - page_started_at, 3
+                            )
+                        last = row
+                        objects_yielded += 1
+                        encoded_bytes += separator_size + size
+                        if self.max_page_bytes and size > self.max_page_bytes:
+                            oversized = True
+                        yield serialized
+
+                    if stopped_for_bytes:
+                        break
+                    if limit is not None and objects_yielded >= limit:
+                        more = batch_has_more
+                        if more:
+                            stop_reason = "objects"
+                        break
+                    if not batch_has_more:
+                        break
+
+                    batch_last = batch[-1]
+                    current_next_kwargs = {
+                        "date_added": batch_last[0],
+                        "id": batch_last[1],
+                    }
 
                 assert stream is not None
                 stream.has_objects = objects_yielded > 0
@@ -1727,15 +1759,41 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     stop_reason=stop_reason,
                     oversized_object=oversized,
                     first_object_elapsed_seconds=first_object_elapsed_seconds,
+                    database_batches=database_batches,
+                    slowest_database_batch_seconds=round(
+                        slowest_database_batch_seconds, 3
+                    ),
                 )
+            except GeneratorExit:
+                log.warning(
+                    "taxii2.objects.page_aborted",
+                    collection_id=str(collection_id),
+                    objects=objects_yielded,
+                    requested_limit=limit,
+                    encoded_object_bytes=encoded_bytes,
+                    database_batches=database_batches,
+                    first_object_elapsed_seconds=first_object_elapsed_seconds,
+                    slowest_database_batch_seconds=round(
+                        slowest_database_batch_seconds, 3
+                    ),
+                )
+                raise
+            finally:
+                _close()
+
+        objects = _objects()
+
+        def _close_stream():
+            try:
+                objects.close()
             finally:
                 _close()
 
         stream = STIXObjectStream(
-            objects=_objects(),
+            objects=objects,
             date_added_first=None,
             date_added_last=None,
-            close=_close,
+            close=_close_stream,
             objects_are_serialized=True,
             has_objects=None,
         )

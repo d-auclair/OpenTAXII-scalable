@@ -126,17 +126,15 @@ def test_stream_idle_timeout_sets_transaction_local_minimum(taxii2_sqldb_api):
 def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
     events = []
 
-    class LazyRows:
-        def __iter__(self):
-            events.append("rows-iterated")
-            return iter(())
-
     connection_factory = Mock()
     connection = connection_factory.execution_options.return_value
     session = Mock()
     query = Mock()
-    rows = query.with_entities.return_value.execution_options.return_value
-    rows.yield_per.return_value = LazyRows()
+    query.with_entities.return_value.all.return_value = []
+
+    def filtered_query(**kwargs):
+        events.append("query-executed")
+        return query, None
 
     with (
         patch.object(
@@ -148,7 +146,7 @@ def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
         patch.object(
             taxii2_sqldb_api,
             "_filtered_objects_query",
-            return_value=(query, None),
+            side_effect=filtered_query,
         ),
         patch.object(
             taxii2_sqldb_api, "_ensure_postgresql_stream_idle_timeout"
@@ -163,9 +161,70 @@ def test_bounded_page_enforces_idle_transaction_timeout(taxii2_sqldb_api):
     session.close.assert_not_called()
     assert events == []
     assert list(page.objects) == []
-    assert events == ["rows-iterated"]
+    assert events == ["query-executed"]
     session.close.assert_called_once_with()
     assert page.has_objects is False
+
+
+def test_bounded_page_uses_small_keyset_queries(taxii2_sqldb_api):
+    taxii2_sqldb_api.page_objects_batch_size = 2
+    connection_factory = Mock()
+    connection = connection_factory.execution_options.return_value
+    session = Mock()
+    query = Mock()
+    rows = query.with_entities.return_value.all
+    object_rows = [
+        (
+            NOW + datetime.timedelta(seconds=index),
+            f"indicator--{index}",
+            "indicator",
+            "2.1",
+            "{}",
+        )
+        for index in range(4)
+    ]
+    rows.side_effect = [object_rows[:3], object_rows[2:4]]
+
+    with (
+        patch.object(
+            taxii2_sqldb_api.db.engine,
+            "connect",
+            return_value=connection_factory,
+        ),
+        patch("opentaxii.persistence.sqldb.api.Session", return_value=session),
+        patch.object(
+            taxii2_sqldb_api,
+            "_filtered_objects_query",
+            return_value=(query, None),
+        ) as filtered_query,
+        patch.object(
+            taxii2_sqldb_api, "_ensure_postgresql_stream_idle_timeout"
+        ),
+    ):
+        page = taxii2_sqldb_api._get_serialized_object_page(
+            collection_id=COLLECTIONS[5].id,
+            limit=3,
+        )
+        objects = [json.loads(item) for item in page.objects]
+
+    assert [item["id"] for item in objects] == [
+        "indicator--0",
+        "indicator--1",
+        "indicator--2",
+    ]
+    assert [
+        call.kwargs["limit"] for call in filtered_query.call_args_list
+    ] == [2, 1]
+    assert filtered_query.call_args_list[0].kwargs["next_kwargs"] is None
+    assert filtered_query.call_args_list[1].kwargs["next_kwargs"] == {
+        "date_added": object_rows[1][0],
+        "id": object_rows[1][1],
+    }
+    assert page.more is True
+    assert page.next_param == taxii2_sqldb_api.get_next_param(
+        {"date_added": object_rows[2][0], "id": object_rows[2][1]}
+    )
+    session.close.assert_called_once_with()
 
 
 def test_object_stream_closes_preliminary_request_transaction(taxii2_sqldb_api):
