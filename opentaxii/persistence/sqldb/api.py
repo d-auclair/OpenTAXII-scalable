@@ -1636,6 +1636,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             database_batches = 0
             slowest_database_batch_seconds = 0.0
             current_next_kwargs = next_kwargs
+            adaptive_fetch_count = 1
             try:
                 while True:
                     remaining = (
@@ -1643,7 +1644,10 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     )
                     if remaining is not None and remaining <= 0:
                         break
-                    fetch_count = self.page_objects_batch_size
+                    fetch_count = min(
+                        adaptive_fetch_count,
+                        self.page_objects_batch_size,
+                    )
                     if remaining is not None:
                         fetch_count = min(fetch_count, remaining)
 
@@ -1739,6 +1743,10 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                         "date_added": batch_last[0],
                         "id": batch_last[1],
                     }
+                    adaptive_fetch_count = min(
+                        self.page_objects_batch_size,
+                        adaptive_fetch_count * 2,
+                    )
 
                 assert stream is not None
                 stream.has_objects = objects_yielded > 0

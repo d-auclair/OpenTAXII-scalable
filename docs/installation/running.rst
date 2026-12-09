@@ -127,9 +127,9 @@ exact bounds are not known until after the HTTP headers have been sent. Up to
 16384 rows are fetched at a time by default.
 Configure ``stream_idle_transaction_timeout_seconds`` and
 ``stream_objects_batch_size`` on the TAXII 2 SQL persistence API to tune these
-values; set the timeout to ``0`` to opt out. Byte-bounded pages issue keyset
-queries for at most 10 database rows per batch by default, configurable with
-``page_objects_batch_size``. Objects responses are paginated
+values; set the timeout to ``0`` to opt out. Byte-bounded pages begin with a
+one-row keyset query and double successful batches up to 10 rows by default,
+configurable with ``page_objects_batch_size``. Objects responses are paginated
 at approximately 25 MiB of encoded STIX data by default, independently of the
 client's object-count limit. Configure ``max_page_bytes`` to change that
 budget, or set it to ``0`` to disable byte-based pagination.

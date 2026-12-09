@@ -183,7 +183,7 @@ def test_bounded_page_uses_small_keyset_queries(taxii2_sqldb_api):
         )
         for index in range(4)
     ]
-    rows.side_effect = [object_rows[:3], object_rows[2:4]]
+    rows.side_effect = [object_rows[:2], object_rows[1:4]]
 
     with (
         patch.object(
@@ -214,11 +214,11 @@ def test_bounded_page_uses_small_keyset_queries(taxii2_sqldb_api):
     ]
     assert [
         call.kwargs["limit"] for call in filtered_query.call_args_list
-    ] == [2, 1]
+    ] == [1, 2]
     assert filtered_query.call_args_list[0].kwargs["next_kwargs"] is None
     assert filtered_query.call_args_list[1].kwargs["next_kwargs"] == {
-        "date_added": object_rows[1][0],
-        "id": object_rows[1][1],
+        "date_added": object_rows[0][0],
+        "id": object_rows[0][1],
     }
     assert page.more is True
     assert page.next_param == taxii2_sqldb_api.get_next_param(

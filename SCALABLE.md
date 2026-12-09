@@ -31,11 +31,11 @@ collection pagination index. The default latest-version filter probes the
 existing `(collection_id, id, version)` unique index rather than aggregating
 all versions for every candidate row.
 
-Byte-bounded pages issue internal keyset queries of 10 rows by default. These
-queries share one read-only, repeatable-read transaction. A client request for
-500 objects is still one TAXII request and response, but PostgreSQL processes
-it as a sequence of small queries so completed rows can reach the response
-between database operations.
+Byte-bounded pages start with a one-row internal keyset query and double batch
+sizes up to 10 rows by default. These queries share one read-only,
+repeatable-read transaction. A client request for 500 objects is still one
+TAXII request and response, but PostgreSQL processes it as a sequence of small
+queries so completed rows can reach the response between database operations.
 
 The TAXII JSON envelope is streamed instead of being constructed as one large
 string. Output is coalesced up to 256 KiB and available data is flushed
@@ -165,7 +165,7 @@ portable materialized implementation.
 | Setting | Default |
 | --- | ---: |
 | Encoded object target per page | 25 MiB |
-| PostgreSQL internal page query | 10 rows |
+| PostgreSQL internal page query | 1 row, increasing to 10 |
 | Unbounded PostgreSQL cursor fetch | 16,384 rows |
 | Object upsert batch | 1,000 objects |
 | Object delete batch | 400 objects |

@@ -171,12 +171,13 @@ the application joins those fragments without parsing the payload into JSONB
 or building a second Python object graph. Portable backends retain the
 standard-library JSON encoder path. The HTTP layer coalesces serialized output
 into 256-KiB chunks to reduce WSGI and proxy write overhead.
-Byte-bounded pages use internal keyset queries of 10 rows by default
-(configurable as `page_objects_batch_size`). The queries share one repeatable
-snapshot, but each has a small SQL limit so a client's large object-count limit
-does not become one blocking database operation. This also prevents unusually
-large objects from being fetched for the client's complete count before the
-byte budget is evaluated.
+Byte-bounded pages start with a one-row internal keyset query and double
+successful batches up to 10 rows by default (configurable as
+`page_objects_batch_size`). The queries share one repeatable snapshot, but each
+has a small SQL limit so a client's large object-count limit does not become
+one blocking database operation. This also prevents unusually large objects
+from being fetched for the client's complete count before the byte budget is
+evaluated.
 Unlimited PostgreSQL streams use first/last probes over the indexed result
 ordering for TAXII date-bound headers rather than a full aggregate scan.
 
