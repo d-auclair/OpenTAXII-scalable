@@ -130,6 +130,12 @@ Properties
             connection values are raised to this minimum for streaming and
             byte-bounded page transactions; higher values are preserved. Set
             to ``0`` to disable this minimum.
+          - ``postgresql_disable_incremental_sort`` — disable PostgreSQL
+            incremental sort inside object-read transactions (default:
+            enabled). This prevents a date-only index scan and sort from
+            displacing the ordered collection pagination index on collections
+            with many historical versions. Set to ``no`` to retain the
+            database's normal planner setting.
           - ``stream_objects_batch_size`` — number of PostgreSQL rows fetched
             at once by an unbounded read stream (default: 16384). Increasing
             this reduces cursor round trips but increases memory use and the

@@ -30,6 +30,17 @@ def test_stream_taxii2_object_envelope_yields_syntax_before_objects():
     }
 
 
+def test_stream_taxii2_object_envelope_flushes_first_object_immediately():
+    chunks = stream_taxii2_object_envelope(
+        ('{"id": "indicator--one"}', '{"id": "indicator--two"}'),
+        more=False,
+        objects_are_serialized=True,
+    )
+
+    assert next(chunks) == '{"objects": ['
+    assert next(chunks) == '{"id": "indicator--one"}'
+
+
 def test_stream_taxii2_object_envelope_preserves_next_parameter():
     chunks = stream_taxii2_object_envelope(
         ({"id": str(index), "value": "x" * 20} for index in range(2)),

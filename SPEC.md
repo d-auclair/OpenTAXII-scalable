@@ -151,8 +151,16 @@ unlimited PostgreSQL streaming when no object limit is requested.
 The default latest-version filter probes the first or last entry in the unique
 ``(collection_id, id, version)`` index. It does not aggregate every stored
 version for each candidate object. Pagination cursors use a row-value
-comparison on ``(date_added, id)`` so the collection ordering index can serve
-the resume boundary directly.
+comparison on ``(collection_id, date_added, id)`` so the collection ordering
+index can serve the resume boundary directly. The collection identifier is
+constant within an objects request and is not added to the external cursor
+token.
+
+PostgreSQL object-read transactions disable incremental sort by default. This
+is transaction-local and configurable as
+`postgresql_disable_incremental_sort`; it prevents a date-only scan plus
+incremental sort from displacing the fully ordered collection pagination index
+on collections with many historical versions.
 
 PostgreSQL object-read sessions enforce a transaction-local minimum of 900
 seconds for `idle_in_transaction_session_timeout` (configurable as
@@ -174,10 +182,14 @@ into 256-KiB chunks to reduce WSGI and proxy write overhead.
 Byte-bounded pages start with a one-row internal keyset query and double
 successful batches up to 10 rows by default (configurable as
 `page_objects_batch_size`). The queries share one repeatable snapshot, but each
-has a small SQL limit so a client's large object-count limit does not become
-one blocking database operation. This also prevents unusually large objects
-from being fetched for the client's complete count before the byte budget is
-evaluated.
+uses its exact small SQL limit, without the ordinary page look-ahead row, so a
+client's large object-count limit does not become one blocking database
+operation. The first returned object is flushed immediately before the batch
+size increases. This also prevents unusually large objects from being fetched
+for the client's complete count before the byte budget is evaluated. A page
+which exactly fills the requested object count may conservatively report more
+results and use the following request to prove that the result set is
+exhausted.
 Unlimited PostgreSQL streams use first/last probes over the indexed result
 ordering for TAXII date-bound headers rather than a full aggregate scan.
 

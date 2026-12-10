@@ -79,6 +79,7 @@ def test_next_filter_uses_composite_index_row_comparison(taxii2_sqldb_api):
     query = taxii2_sqldb_api._objects_query(COLLECTIONS[5].id, ordered=True)
     query = taxii2_sqldb_api._apply_next_kwargs(
         query,
+        COLLECTIONS[5].id,
         {
             "date_added": STIX_OBJECTS[0].date_added,
             "id": STIX_OBJECTS[0].id,
@@ -86,7 +87,24 @@ def test_next_filter_uses_composite_index_row_comparison(taxii2_sqldb_api):
     )
     sql = str(query.statement)
 
-    assert "date_added, opentaxii_stixobject.id) >" in sql
+    assert (
+        "collection_id, opentaxii_stixobject.date_added, "
+        "opentaxii_stixobject.id) >" in sql
+    )
+
+
+def test_postgresql_object_reads_disable_incremental_sort(taxii2_sqldb_api):
+    session = Mock()
+
+    with patch.object(
+        taxii2_sqldb_api, "_ensure_postgresql_stream_idle_timeout"
+    ) as ensure_timeout:
+        taxii2_sqldb_api._configure_postgresql_object_read(session)
+
+    setting_sql = str(session.execute.call_args.args[0])
+    assert "enable_incremental_sort" in setting_sql
+    assert "set_config" in setting_sql
+    ensure_timeout.assert_called_once_with(session)
 
 
 def test_stream_idle_timeout_raises_existing_setting_to_configured_minimum(
@@ -183,7 +201,7 @@ def test_bounded_page_uses_small_keyset_queries(taxii2_sqldb_api):
         )
         for index in range(4)
     ]
-    rows.side_effect = [object_rows[:2], object_rows[1:4]]
+    rows.side_effect = [object_rows[:1], object_rows[1:3]]
 
     with (
         patch.object(
@@ -216,6 +234,9 @@ def test_bounded_page_uses_small_keyset_queries(taxii2_sqldb_api):
         call.kwargs["limit"] for call in filtered_query.call_args_list
     ] == [1, 2]
     assert filtered_query.call_args_list[0].kwargs["next_kwargs"] is None
+    assert (
+        filtered_query.call_args_list[0].kwargs["include_lookahead"] is False
+    )
     assert filtered_query.call_args_list[1].kwargs["next_kwargs"] == {
         "date_added": object_rows[0][0],
         "id": object_rows[0][1],
@@ -1766,6 +1787,59 @@ def test_add_objects_only_keep_latest_version(taxii2_sqldb_api: Taxii2SQLDatabas
     assert len(db_objects) == 1
     assert db_objects[0].version == get_object_version(newer_object)
     assert db_objects[0].serialized_data["pattern"] == newer_object["pattern"]
+
+
+def test_add_objects_retains_versions_when_latest_only_is_disabled(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI,
+):
+    taxii2_sqldb_api.only_keep_latest_version = False
+    object_id = "indicator--22222222-2222-4222-8222-222222222222"
+    older_object = {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": object_id,
+        "created": "2024-01-01T00:00:00.000Z",
+        "modified": "2024-01-01T00:00:00.000Z",
+    }
+    newer_object = dict(
+        older_object,
+        modified="2024-01-02T00:00:00.000Z",
+    )
+
+    taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [older_object]
+    )
+    taxii2_sqldb_api.add_objects(
+        API_ROOTS[0].id, COLLECTIONS[5].id, [newer_object]
+    )
+
+    db_objects = (
+        taxii2_sqldb_api.db.session.query(STIXObject)
+        .filter(
+            STIXObject.collection_id == COLLECTIONS[5].id,
+            STIXObject.id == object_id,
+        )
+        .all()
+    )
+    assert {obj.version for obj in db_objects} == {
+        get_object_version(older_object),
+        get_object_version(newer_object),
+    }
+
+
+def test_prune_old_versions_is_inert_when_latest_only_is_disabled(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI,
+):
+    taxii2_sqldb_api.only_keep_latest_version = False
+
+    with patch.object(taxii2_sqldb_api.db.session, "query") as query:
+        deleted = taxii2_sqldb_api._prune_old_versions(
+            COLLECTIONS[5].id,
+            ["indicator--33333333-3333-4333-8333-333333333333"],
+        )
+
+    assert deleted == 0
+    query.assert_not_called()
 
 
 @pytest.mark.parametrize(

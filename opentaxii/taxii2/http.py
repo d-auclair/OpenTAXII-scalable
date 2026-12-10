@@ -34,12 +34,14 @@ def _buffer_text_chunks(
     chunks: Iterable[str],
     chunk_size: int,
     flush_interval_seconds: float,
+    flush_first_chunk: bool = False,
 ) -> Iterator[str]:
     """Coalesce fragments, flushing by size or elapsed production time."""
 
     buffer = []
     buffered_size = 0
     last_flush = time.monotonic()
+    first_flush_pending = flush_first_chunk
     for chunk in chunks:
         offset = 0
         while offset < len(chunk):
@@ -52,10 +54,11 @@ def _buffer_text_chunks(
                 flush_interval_seconds > 0
                 and time.monotonic() - last_flush >= flush_interval_seconds
             )
-            if buffered_size == chunk_size or flush_due:
+            if buffered_size == chunk_size or flush_due or first_flush_pending:
                 yield "".join(buffer)
                 buffer = []
                 buffered_size = 0
+                first_flush_pending = False
                 # Measure production time, not time spent blocked while the
                 # downstream server or client consumes the yielded chunk.
                 last_flush = time.monotonic()
@@ -112,6 +115,10 @@ def stream_taxii2_object_envelope(
         _object_chunks(),
         max(1, int(chunk_size)),
         max(0.0, float(flush_interval_seconds)),
+        # The opening syntax is sent separately. Flush the first object as
+        # soon as it is available so the following database batch cannot
+        # leave a proxy seeing only the 18-byte envelope prefix.
+        flush_first_chunk=True,
     )
 
 

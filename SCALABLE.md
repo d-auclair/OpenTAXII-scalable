@@ -31,11 +31,19 @@ collection pagination index. The default latest-version filter probes the
 existing `(collection_id, id, version)` unique index rather than aggregating
 all versions for every candidate row.
 
-Byte-bounded pages start with a one-row internal keyset query and double batch
-sizes up to 10 rows by default. These queries share one read-only,
-repeatable-read transaction. A client request for 500 objects is still one
-TAXII request and response, but PostgreSQL processes it as a sequence of small
-queries so completed rows can reach the response between database operations.
+PostgreSQL object-read transactions disable incremental sort by default. The
+setting is transaction-local and configurable. Cursor predicates and ordering
+use the complete `(collection_id, date_added, id)` key so the planner can use
+the collection pagination index instead of scanning and sorting a date-only
+index.
+
+Byte-bounded pages start with an exact one-row internal keyset query, flush
+that object, and then double batch sizes up to 10 rows by default. The internal
+queries do not add the ordinary pagination look-ahead row. These queries share
+one read-only, repeatable-read transaction. A client request for 500 objects is
+still one TAXII request and response, but PostgreSQL processes it as a sequence
+of small queries so completed rows can reach the response between database
+operations.
 
 The TAXII JSON envelope is streamed instead of being constructed as one large
 string. Output is coalesced up to 256 KiB and available data is flushed
@@ -79,7 +87,8 @@ of SQL parameters in one statement.
 Concurrent mutations of the same STIX object use database locking and retry
 handling. Mutations for unrelated objects or collections can proceed
 independently. An optional `only_keep_latest_version` setting removes older
-versions when a newer version is stored.
+versions when a newer version is stored. The setting is applied to synchronous
+writes and to the separate asynchronous queue worker processes.
 
 Bulk deletion of multiple object IDs is supported.
 
@@ -170,6 +179,7 @@ portable materialized implementation.
 | Object upsert batch | 1,000 objects |
 | Object delete batch | 400 objects |
 | Object-read idle timeout minimum | 900 seconds |
+| PostgreSQL incremental sort for object reads | Disabled |
 | Maximum request body | 200 MiB |
 | Asynchronous queue | Disabled |
 

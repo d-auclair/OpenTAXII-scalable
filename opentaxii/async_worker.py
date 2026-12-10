@@ -35,7 +35,19 @@ def _load_api(config_path=None):
     settings = taxii2.get("async_queue") or {}
     if not settings.get("enabled", False):
         raise RuntimeError("taxii2.async_queue.enabled must be true")
-    api = initialize_api(taxii2["persistence_api"])
+    api_config = taxii2["persistence_api"]
+    api = initialize_api(api_config)
+    api_parameters = api_config.get("parameters") or {}
+    if (
+        "only_keep_latest_version" not in api_parameters
+        and hasattr(api, "only_keep_latest_version")
+    ):
+        # Keep worker configuration consistent with TAXII2Server. The worker
+        # performs the database mutation, so applying this setting only in the
+        # HTTP process would retain every historical version for queued writes.
+        api.only_keep_latest_version = bool(
+            taxii2.get("only_keep_latest_version", False)
+        )
     required = ("configure_async_queue", "process_next_async_task")
     if not all(hasattr(api, name) for name in required):
         raise RuntimeError(
@@ -53,7 +65,13 @@ def _worker_main(config_path, stop_event, worker_number, max_tasks):
     configure_logging(config["logging"], plain=True)
     owner = f"{os.uname().nodename}:{os.getpid()}:{worker_number}:{uuid.uuid4()}"
     processed_tasks = 0
-    log.info("taxii2.async_queue.worker_started", owner=owner)
+    log.info(
+        "taxii2.async_queue.worker_started",
+        owner=owner,
+        only_keep_latest_version=getattr(
+            api, "only_keep_latest_version", None
+        ),
+    )
     while not stop_event.is_set():
         try:
             processed = api.process_next_async_task(owner)

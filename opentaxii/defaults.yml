@@ -53,6 +53,7 @@ taxii2:
       stream_objects_batch_size: 16384
       page_objects_batch_size: 10
       stream_idle_transaction_timeout_seconds: 900
+      postgresql_disable_incremental_sort: yes
       max_page_bytes: 26214400
       verify_indexes: yes
       require_indexes: no

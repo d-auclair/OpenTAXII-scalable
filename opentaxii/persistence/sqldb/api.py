@@ -53,6 +53,7 @@ DEFAULT_DELETE_BATCH_SIZE = 400
 DEFAULT_STREAM_OBJECTS_BATCH_SIZE = 16384
 DEFAULT_PAGE_OBJECTS_BATCH_SIZE = 10
 DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS = 900
+DEFAULT_POSTGRESQL_DISABLE_INCREMENTAL_SORT = True
 DEFAULT_MAX_PAGE_BYTES = 25 * 1024 * 1024
 DEFAULT_ASYNC_QUEUE = {
     "enabled": False,
@@ -563,6 +564,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         stream_idle_transaction_timeout_seconds=(
             DEFAULT_STREAM_IDLE_TRANSACTION_TIMEOUT_SECONDS
         ),
+        postgresql_disable_incremental_sort=(
+            DEFAULT_POSTGRESQL_DISABLE_INCREMENTAL_SORT
+        ),
         max_page_bytes=DEFAULT_MAX_PAGE_BYTES,
         only_keep_latest_version=False,
         async_queue=None,
@@ -577,6 +581,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self.page_objects_batch_size = max(1, int(page_objects_batch_size))
         self.stream_idle_transaction_timeout_seconds = max(
             0, int(stream_idle_transaction_timeout_seconds)
+        )
+        self.postgresql_disable_incremental_sort = bool(
+            postgresql_disable_incremental_sort
         )
         self.max_page_bytes = max(0, int(max_page_bytes))
         self.only_keep_latest_version = bool(only_keep_latest_version)
@@ -719,6 +726,10 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         self, collection_id: uuid.UUID, object_ids: List[str]
     ) -> int:
         """Delete all but the database-wide newest version in set-based batches."""
+        if not self.only_keep_latest_version:
+            # Keep deletion impossible outside the explicitly configured
+            # latest-only path, even if a future caller omits its own guard.
+            return 0
         deleted = 0
         object_ids = sorted(set(object_ids))
         table = taxii2models.STIXObject.__table__
@@ -1036,7 +1047,9 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         )
         if ordered:
             query = query.order_by(
-                taxii2models.STIXObject.date_added, taxii2models.STIXObject.id
+                taxii2models.STIXObject.collection_id,
+                taxii2models.STIXObject.date_added,
+                taxii2models.STIXObject.id,
             )
         return query
 
@@ -1048,15 +1061,20 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         return query
 
     def _apply_next_kwargs(
-        self, query: Query, next_kwargs: Optional[Dict] = None
+        self,
+        query: Query,
+        collection_id: uuid.UUID,
+        next_kwargs: Optional[Dict] = None,
     ) -> Query:
         if next_kwargs is not None:
             query = query.filter(
                 sqlalchemy.tuple_(
+                    taxii2models.STIXObject.collection_id,
                     taxii2models.STIXObject.date_added,
                     taxii2models.STIXObject.id,
                 )
                 > sqlalchemy.tuple_(
+                    collection_id,
                     next_kwargs["date_added"],
                     next_kwargs["id"],
                 )
@@ -1145,10 +1163,13 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         return query
 
     def _apply_limit(
-        self, query: Query, limit: Optional[int] = None
+        self,
+        query: Query,
+        limit: Optional[int] = None,
+        include_lookahead: bool = True,
     ) -> Tuple[Query, bool]:
         if limit is not None:
-            query = query.limit(limit + 1)
+            query = query.limit(limit + (1 if include_lookahead else 0))
         return query, False
 
     @staticmethod
@@ -1256,15 +1277,20 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_spec_version: Optional[List[str]] = None,
         ordered: bool = True,
         session: Optional[Session] = None,
+        include_lookahead: bool = True,
     ) -> Tuple[Query, bool]:
         query = self._objects_query(collection_id, ordered, session=session)
         query = self._apply_added_after(query, added_after)
-        query = self._apply_next_kwargs(query, next_kwargs)
+        query = self._apply_next_kwargs(query, collection_id, next_kwargs)
         query = self._apply_match_id(query, match_id)
         query = self._apply_match_type(query, match_type)
         query = self._apply_match_version(query, collection_id, match_version)
         query = self._apply_match_spec_version(query, match_spec_version)
-        query, more = self._apply_limit(query, limit)
+        query, more = self._apply_limit(
+            query,
+            limit,
+            include_lookahead=include_lookahead,
+        )
         return query, more
 
     def get_manifest(
@@ -1279,7 +1305,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_spec_version: Optional[List[str]] = None,
     ) -> Tuple[List[entities.ManifestRecord], bool]:
         if self.db.engine.dialect.name == "postgresql":
-            self._ensure_postgresql_stream_idle_timeout(self.db.session)
+            self._configure_postgresql_object_read(self.db.session)
         query, more = self._filtered_objects_query(
             collection_id=collection_id,
             limit=limit,
@@ -1324,7 +1350,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         match_spec_version: Optional[List[str]] = None,
     ) -> Tuple[List[entities.STIXObject], bool, Optional[str]]:
         if self.db.engine.dialect.name == "postgresql":
-            self._ensure_postgresql_stream_idle_timeout(self.db.session)
+            self._configure_postgresql_object_read(self.db.session)
         query, more = self._filtered_objects_query(
             collection_id=collection_id,
             limit=limit,
@@ -1477,7 +1503,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             # Establish one read-only repeatable snapshot before calculating
             # headers. The row cursor below remains in this same transaction.
             session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
-            self._ensure_postgresql_stream_idle_timeout(session)
+            self._configure_postgresql_object_read(session)
             bounds_query, _ = self._filtered_objects_query(
                 ordered=False, **filter_kwargs
             )
@@ -1616,7 +1642,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
 
         try:
             session.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
-            self._ensure_postgresql_stream_idle_timeout(session)
+            self._configure_postgresql_object_read(session)
         except Exception:
             _close()
             raise
@@ -1667,6 +1693,12 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                         match_spec_version=match_spec_version,
                         ordered=True,
                         session=session,
+                        # Internal keyset batches must use the exact limit.
+                        # The ordinary page helper adds one look-ahead row,
+                        # which turns the initial LIMIT 1 probe into LIMIT 2
+                        # and can select a dramatically slower PostgreSQL
+                        # plan before the first response object is available.
+                        include_lookahead=False,
                     )
                     rows = query.with_entities(
                         taxii2models.STIXObject.date_added,
@@ -1692,9 +1724,33 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                             requested_rows=fetch_count,
                             elapsed_seconds=round(batch_elapsed, 3),
                         )
+                    if batch_elapsed >= 1.0:
+                        log.warning(
+                            "taxii2.objects.page_slow_batch",
+                            collection_id=str(collection_id),
+                            batch=database_batches,
+                            requested_rows=fetch_count,
+                            rows=len(rows),
+                            elapsed_seconds=round(batch_elapsed, 3),
+                            cursor_date_added=(
+                                current_next_kwargs.get("date_added")
+                                if current_next_kwargs
+                                else None
+                            ),
+                            cursor_id=(
+                                current_next_kwargs.get("id")
+                                if current_next_kwargs
+                                else None
+                            ),
+                        )
 
-                    batch_has_more = len(rows) > fetch_count
-                    batch = rows[:fetch_count]
+                    # A full exact-limit batch may have another row. Continue
+                    # with the next keyset query while the page has capacity.
+                    # At the client's object limit this conservatively emits
+                    # more=true; the following page proves exhaustion without
+                    # delaying this response on a potentially slow look-ahead.
+                    batch_has_more = len(rows) == fetch_count
+                    batch = rows
                     if not batch:
                         break
 
@@ -1806,6 +1862,27 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             has_objects=None,
         )
         return stream
+
+    def _configure_postgresql_object_read(self, session: Session) -> None:
+        """Apply transaction-local PostgreSQL settings for object reads."""
+
+        if self.postgresql_disable_incremental_sort:
+            # PostgreSQL 13+ exposes incremental sort. Apply the setting only
+            # when the server supports it so older releases remain compatible.
+            # The bad plan this prevents scanned more than 11 million
+            # historical rows before returning a 500-object page despite the
+            # fully ordered collection pagination index being available.
+            session.execute(
+                sqlalchemy.text(
+                    "SELECT set_config("
+                    "'enable_incremental_sort', 'off', true) "
+                    "WHERE EXISTS ("
+                    "SELECT 1 FROM pg_settings "
+                    "WHERE name = 'enable_incremental_sort'"
+                    ")"
+                )
+            )
+        self._ensure_postgresql_stream_idle_timeout(session)
 
     def _ensure_postgresql_stream_idle_timeout(self, session: Session) -> None:
         """Enforce the configured minimum timeout for an object-read transaction."""
