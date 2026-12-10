@@ -130,11 +130,12 @@ Configure ``stream_idle_transaction_timeout_seconds`` and
 values; set the timeout to ``0`` to opt out. Byte-bounded pages begin with an
 exact one-row keyset query, flush that object, and double successful batches up
 to 10 rows by default, configurable with ``page_objects_batch_size``. Internal
-queries do not add the ordinary pagination look-ahead row. Objects responses
-are paginated
-at approximately 25 MiB of encoded STIX data by default, independently of the
-client's object-count limit. Configure ``max_page_bytes`` to change that
-budget, or set it to ``0`` to disable byte-based pagination.
+queries do not add the ordinary pagination look-ahead row. Requests carrying
+an object ``limit`` are paginated at approximately 25 MiB of encoded STIX data
+by default; the byte budget may stop a page before the client's object-count
+limit. Requests without ``limit`` retain the unbounded PostgreSQL stream.
+Configure ``max_page_bytes`` to change the paged-request budget, or set it to
+``0`` to disable the byte cap.
 PostgreSQL incremental sort is disabled within object-read transactions by
 default so the ordered collection pagination index remains eligible for large
 versioned collections. This is configurable with

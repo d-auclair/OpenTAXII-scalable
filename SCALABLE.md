@@ -45,6 +45,9 @@ still one TAXII request and response, but PostgreSQL processes it as a sequence
 of small queries so completed rows can reach the response between database
 operations.
 
+The byte limit applies only when the request includes an object ``limit``.
+Requests without ``limit`` use the unbounded PostgreSQL cursor stream.
+
 The TAXII JSON envelope is streamed instead of being constructed as one large
 string. Output is coalesced up to 256 KiB and available data is flushed
 approximately once per second. Nginx buffering is disabled through the

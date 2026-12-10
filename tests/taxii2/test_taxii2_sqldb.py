@@ -275,6 +275,33 @@ def test_object_stream_closes_preliminary_request_transaction(taxii2_sqldb_api):
     get_page.assert_called_once()
 
 
+def test_object_stream_without_limit_ignores_page_byte_budget(taxii2_sqldb_api):
+    class UnboundedStreamSelected(Exception):
+        pass
+
+    taxii2_sqldb_api.max_page_bytes = 1
+    with (
+        patch.object(taxii2_sqldb_api.db.engine.dialect, "name", "postgresql"),
+        patch.object(taxii2_sqldb_api.db.session, "remove") as remove_session,
+        patch.object(
+            taxii2_sqldb_api,
+            "_get_serialized_object_page",
+        ) as get_page,
+        patch.object(
+            taxii2_sqldb_api.db.engine,
+            "connect",
+            side_effect=UnboundedStreamSelected,
+        ),
+        pytest.raises(UnboundedStreamSelected),
+    ):
+        taxii2_sqldb_api.get_objects_stream(
+            collection_id=COLLECTIONS[5].id,
+        )
+
+    remove_session.assert_called_once_with()
+    get_page.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ["db_api_roots"],
     [
@@ -1048,6 +1075,25 @@ def test_byte_bounded_page_allows_one_oversized_object():
     assert encoded_bytes == len("oversized")
     assert stop_reason == "bytes"
     assert oversized is True
+
+
+def test_unbounded_materialized_objects_ignore_page_byte_budget(
+    taxii2_sqldb_api: Taxii2SQLDatabaseAPI, db_stix_objects
+):
+    taxii2_sqldb_api.max_page_bytes = 1
+    with patch.object(
+        taxii2_sqldb_api,
+        "_take_byte_bounded_page",
+        wraps=taxii2_sqldb_api._take_byte_bounded_page,
+    ) as take_page:
+        objects, more, next_param = taxii2_sqldb_api.get_objects(
+            collection_id=COLLECTIONS[5].id,
+        )
+
+    assert objects
+    assert more is False
+    assert next_param is None
+    assert take_page.call_args.args[2] == 0
 
 
 def test_serialized_object_text_combines_identity_without_reencoding_payload():

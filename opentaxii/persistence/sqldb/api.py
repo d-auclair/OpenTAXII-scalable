@@ -1366,12 +1366,13 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             max_row_buffer=self.page_objects_batch_size,
         ).yield_per(self.page_objects_batch_size)
         iterator = iter(query)
+        page_byte_budget = self.max_page_bytes if limit is not None else 0
         try:
             items, more, encoded_bytes, stop_reason, oversized = (
                 self._take_byte_bounded_page(
                     iterator,
                     limit,
-                    self.max_page_bytes,
+                    page_byte_budget,
                     self._encoded_object_size,
                 )
             )
@@ -1388,7 +1389,7 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             objects=len(items),
             requested_limit=limit,
             encoded_object_bytes=encoded_bytes,
-            max_page_bytes=self.max_page_bytes,
+            max_page_bytes=page_byte_budget,
             stop_reason=stop_reason,
             oversized_object=oversized,
         )
@@ -1432,7 +1433,11 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
         # default timeout while a large page is assembled.
         self.db.session.remove()
 
-        if self.max_page_bytes or limit is not None:
+        # A byte budget refines an explicitly paged request; it must not turn
+        # an unbounded dump into a page merely because max_page_bytes is
+        # configured. Requests without ``limit`` retain the server-side cursor
+        # streaming path below.
+        if limit is not None:
             return self._get_serialized_object_page(
                 collection_id=collection_id,
                 limit=limit,

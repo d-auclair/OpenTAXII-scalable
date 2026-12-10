@@ -127,10 +127,10 @@ The retry interval is configurable. Reads and status requests are never
 subject to asynchronous write-queue admission limits.
 
 PostgreSQL collection reads use a server-side cursor in a dedicated
-read-only, repeatable-read transaction. PostgreSQL assembles byte-bounded pages
-incrementally from a server-side cursor instead of materializing the client's
-entire requested object count. The HTTP response opens the standard JSON
-envelope before the first cursor fetch; after the objects determine the page
+read-only, repeatable-read transaction. For requests with an object ``limit``,
+PostgreSQL assembles byte-bounded pages incrementally instead of materializing
+the client's entire requested object count. The HTTP response opens the
+standard JSON envelope before the first cursor fetch; after the objects determine the page
 boundary, the server appends the standard `more` and `next` members. Other
 databases use the portable ORM path with the same page budget. The HTTP layer
 serializes both paths as a buffered stream rather than constructing one
@@ -141,12 +141,13 @@ size target. Lazy byte-bounded responses omit the optional TAXII date headers
 because their exact values are not available before response headers are
 committed.
 
-Objects pages contain approximately 25 MiB of encoded object data by default
-(configurable as `max_page_bytes`). The requested object count remains an
-upper bound. The server stops before an additional object would exceed the byte
-budget and supplies `more` and `next`; a single oversized object is returned by
-itself so that pagination always advances. Setting the budget to `0` restores
-unlimited PostgreSQL streaming when no object limit is requested.
+Explicitly paged object responses contain approximately 25 MiB of encoded
+object data by default (configurable as `max_page_bytes`). The requested object
+count remains an upper bound. The server stops before an additional object
+would exceed the byte budget and supplies `more` and `next`; a single oversized
+object is returned by itself so that pagination always advances. A request
+without an object ``limit`` always uses unlimited PostgreSQL streaming. Setting
+the budget to `0` disables the byte cap on explicitly paged requests.
 
 The default latest-version filter probes the first or last entry in the unique
 ``(collection_id, id, version)`` index. It does not aggregate every stored
