@@ -95,6 +95,22 @@ def test_taxii2_upgrade_defers_model_tables_on_empty_database():
     )
 
 
+def test_taxii2_upgrade_defers_queue_tables_on_partial_database():
+    engine = sqlalchemy.create_engine("sqlite://")
+    taxii2models.Base.metadata.create_all(
+        engine,
+        tables=(taxii2models.ApiRoot.__table__, taxii2models.Job.__table__),
+    )
+
+    assert upgrade_schema(engine, "taxii2") == 2
+
+    inspector = sqlalchemy.inspect(engine)
+    assert not inspector.has_table(taxii2models.Collection.__tablename__)
+    assert not inspector.has_table(
+        taxii2models.AsyncQueueCollection.__tablename__
+    )
+
+
 def test_taxii2_upgrade_adds_queue_tables_to_legacy_database():
     engine = sqlalchemy.create_engine("sqlite://")
     legacy_tables = (

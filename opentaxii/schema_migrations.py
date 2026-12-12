@@ -20,15 +20,14 @@ def create_taxii2_async_queue(connection):
     # tables reference collections and jobs, so PostgreSQL cannot create them
     # until that baseline exists. The application startup path creates all
     # current model tables together, including these queue tables.
-    baseline_tables = (
-        taxii2models.ApiRoot.__table__,
+    prerequisite_tables = (
         taxii2models.Job.__table__,
-        taxii2models.JobDetail.__table__,
         taxii2models.Collection.__table__,
-        taxii2models.STIXObject.__table__,
     )
     inspector = sqlalchemy.inspect(connection)
-    if not any(inspector.has_table(table.name) for table in baseline_tables):
+    if not all(
+        inspector.has_table(table.name) for table in prerequisite_tables
+    ):
         return
 
     table_names = (
