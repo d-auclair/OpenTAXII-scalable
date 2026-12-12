@@ -67,6 +67,9 @@ database. Application processes validate registered schema versions at startup
 and report the upgrade command when a migration is required. Run upgrades once
 as a deployment or init step rather than concurrently in every Gunicorn or
 queue-worker process.
+The TAXII 2 upgrade also establishes missing baseline tables on an empty or
+partially initialized database before applying tables with foreign-key
+dependencies.
 
 
 Asynchronous TAXII 2 writes

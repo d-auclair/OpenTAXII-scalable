@@ -83,19 +83,18 @@ def test_database_upgrade_uses_configured_sql_backend(tmp_path, capsys):
     assert sqlalchemy.inspect(engine).has_table(SCHEMA_VERSION_TABLE)
 
 
-def test_taxii2_upgrade_defers_model_tables_on_empty_database():
+def test_taxii2_upgrade_bootstraps_empty_database():
     engine = sqlalchemy.create_engine("sqlite://")
 
     assert upgrade_schema(engine, "taxii2") == 2
 
     inspector = sqlalchemy.inspect(engine)
     assert inspector.has_table(SCHEMA_VERSION_TABLE)
-    assert not inspector.has_table(
-        taxii2models.AsyncQueueCollection.__tablename__
-    )
+    assert inspector.has_table(taxii2models.Collection.__tablename__)
+    assert inspector.has_table(taxii2models.AsyncQueueCollection.__tablename__)
 
 
-def test_taxii2_upgrade_defers_queue_tables_on_partial_database():
+def test_taxii2_upgrade_completes_partial_database():
     engine = sqlalchemy.create_engine("sqlite://")
     taxii2models.Base.metadata.create_all(
         engine,
@@ -105,10 +104,8 @@ def test_taxii2_upgrade_defers_queue_tables_on_partial_database():
     assert upgrade_schema(engine, "taxii2") == 2
 
     inspector = sqlalchemy.inspect(engine)
-    assert not inspector.has_table(taxii2models.Collection.__tablename__)
-    assert not inspector.has_table(
-        taxii2models.AsyncQueueCollection.__tablename__
-    )
+    assert inspector.has_table(taxii2models.Collection.__tablename__)
+    assert inspector.has_table(taxii2models.AsyncQueueCollection.__tablename__)
 
 
 def test_taxii2_upgrade_adds_queue_tables_to_legacy_database():
