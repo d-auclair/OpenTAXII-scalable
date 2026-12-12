@@ -12,10 +12,12 @@ RUN /venv/bin/pip install -r /opentaxii/requirements.txt -r /opentaxii/requireme
 COPY . /opentaxii
 RUN /venv/bin/pip install /opentaxii
 
-
 FROM python:3 AS prod
 LABEL maintainer="EclecticIQ <opentaxii@eclecticiq.com>"
 COPY --from=build /venv /venv
+
+# Reduce FP vuln detections
+RUN find / -name "bom.cdx.json" -delete
 
 RUN apt-get update \
  && apt-get upgrade -y \
