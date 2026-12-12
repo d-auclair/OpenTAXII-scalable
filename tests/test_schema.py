@@ -83,6 +83,42 @@ def test_database_upgrade_uses_configured_sql_backend(tmp_path, capsys):
     assert sqlalchemy.inspect(engine).has_table(SCHEMA_VERSION_TABLE)
 
 
+def test_taxii2_upgrade_defers_model_tables_on_empty_database():
+    engine = sqlalchemy.create_engine("sqlite://")
+
+    assert upgrade_schema(engine, "taxii2") == 2
+
+    inspector = sqlalchemy.inspect(engine)
+    assert inspector.has_table(SCHEMA_VERSION_TABLE)
+    assert not inspector.has_table(
+        taxii2models.AsyncQueueCollection.__tablename__
+    )
+
+
+def test_taxii2_upgrade_adds_queue_tables_to_legacy_database():
+    engine = sqlalchemy.create_engine("sqlite://")
+    legacy_tables = (
+        taxii2models.ApiRoot.__table__,
+        taxii2models.Job.__table__,
+        taxii2models.JobDetail.__table__,
+        taxii2models.Collection.__table__,
+        taxii2models.STIXObject.__table__,
+    )
+    taxii2models.Base.metadata.create_all(engine, tables=legacy_tables)
+
+    assert upgrade_schema(engine, "taxii2") == 2
+
+    inspector = sqlalchemy.inspect(engine)
+    for model in (
+        taxii2models.AsyncQueueCapacity,
+        taxii2models.AsyncQueueCollection,
+        taxii2models.AsyncQueueTask,
+        taxii2models.AsyncQueuePayload,
+        taxii2models.AsyncQueueFailure,
+    ):
+        assert inspector.has_table(model.__tablename__)
+
+
 def test_taxii2_upgrade_adds_collection_pagination_index():
     engine = sqlalchemy.create_engine("sqlite://")
     taxii2models.Base.metadata.create_all(engine)

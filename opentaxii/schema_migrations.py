@@ -15,6 +15,22 @@ from opentaxii.schema import register_migration
 def create_taxii2_async_queue(connection):
     """Create durable queue/archive tables and initialize global counters."""
 
+    # A migration-only deployment step may run against a completely empty
+    # database before create_all() establishes the legacy/base tables. Queue
+    # tables reference collections and jobs, so PostgreSQL cannot create them
+    # until that baseline exists. The application startup path creates all
+    # current model tables together, including these queue tables.
+    baseline_tables = (
+        taxii2models.ApiRoot.__table__,
+        taxii2models.Job.__table__,
+        taxii2models.JobDetail.__table__,
+        taxii2models.Collection.__table__,
+        taxii2models.STIXObject.__table__,
+    )
+    inspector = sqlalchemy.inspect(connection)
+    if not any(inspector.has_table(table.name) for table in baseline_tables):
+        return
+
     table_names = (
         "opentaxii_async_queue_capacity",
         "opentaxii_async_queue_collection",
